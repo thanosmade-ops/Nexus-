@@ -12,6 +12,7 @@ from telegram.ext import (
 )
 
 from betwatch import get_live_events
+from scanner import analyze_events
 
 load_dotenv()
 
@@ -21,28 +22,21 @@ logging.basicConfig(
     force=True
 )
 
-# Απόκρυψη URL που μπορεί να περιέχει το Telegram Bot Token
+# Απόκρυψη HTTP logs που ενδέχεται να περιέχουν tokens
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger("NEXUS")
 
 TOKEN = os.getenv("BOT_TOKEN")
 
-COUNTRIES = {
-    "CO": "Colombia",
-    "PY": "Paraguay",
-    "IN": "India",
-    "GR": "Greece",
-    "EC": "Ecuador",
-    "MX": "Mexico",
-}
+COUNTRIES = ["CO", "PY", "IN", "GR", "EC", "MX"]
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "🚀 Καλώς ήρθες στο NEXUS SCANNER!\n"
-        "Το Telegram bot είναι ενεργό.\n"
-        "Χρησιμοποίησε /help."
+        "🚀 Καλώς ήρθες στο NEXUS SCANNER!\n\n"
+        "Το σύστημα είναι συνδεδεμένο με το Betwatch.\n"
+        "Χρησιμοποίησε /scan για έλεγχο αγώνων."
     )
 
 
@@ -50,71 +44,66 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "📡 NEXUS SCANNER\n\n"
         "/start - Εκκίνηση\n"
+        "/help - Βοήθεια\n"
         "/status - Κατάσταση\n"
-        "/scan - Έλεγχος Betwatch\n"
-        "/help - Βοήθεια"
+        "/scan - Ανάλυση αγώνων Betwatch"
     )
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "🟢 Telegram: Συνδεδεμένο\n"
-        "🌍 Χώρες: CO, PY, IN, GR, EC, MX\n"
-        "📡 Betwatch: Μέσω /scan"
+        "🟢 Betwatch: Διαθέσιμο μέσω /scan\n"
+        "🌍 Χώρες: CO, PY, IN, GR, EC, MX"
     )
 
 
 async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     logger.info("SCAN COMMAND RECEIVED")
 
     await update.effective_message.reply_text(
-        "🔎 Ξεκίνησε ο έλεγχος Betwatch..."
+        "🔎 NEXUS SCANNER: Ξεκινάει η ανάλυση..."
     )
 
     try:
-        logger.info("Calling Betwatch API")
-
         events = await asyncio.to_thread(get_live_events)
-
-        logger.info(
-            "Betwatch returned: %s",
-            type(events).__name__
-        )
 
         if events is None:
             await update.effective_message.reply_text(
                 "🔴 Το Betwatch δεν επέστρεψε δεδομένα.\n"
-                "Έλεγξε τα logs για το ακριβές σφάλμα."
+                "Έλεγξε τα FadeHost logs."
             )
             return
 
-        if isinstance(events, list):
-            count = len(events)
-        elif isinstance(events, dict):
-            data = events.get("data")
-            count = len(data) if isinstance(data, list) else 1
-        else:
-            count = 0
-
-        await update.effective_message.reply_text(
-            "🟢 Το Betwatch απάντησε!\n\n"
-            f"📊 Εγγραφές: {count}"
+        report = await asyncio.to_thread(
+            analyze_events,
+            events
         )
+
+        # Το Telegram έχει όριο μήκους μηνύματος
+        await update.effective_message.reply_text(
+            report[:4000]
+        )
+
+        logger.info("SCAN COMPLETED")
 
     except Exception:
         logger.exception("SCAN FAILED")
 
         await update.effective_message.reply_text(
-            "🔴 Σφάλμα στον έλεγχο. Δες τα FadeHost logs."
+            "🔴 Παρουσιάστηκε σφάλμα στην ανάλυση.\n"
+            "Έλεγξε τα FadeHost logs."
         )
 
 
 async def post_init(application: Application):
     logger.info("NEXUS SCANNER STARTED")
-    logger.info("Countries: %s", list(COUNTRIES.keys()))
+    logger.info("Countries: %s", COUNTRIES)
 
 
 def main():
+
     if not TOKEN:
         raise ValueError("BOT_TOKEN is missing")
 
@@ -131,6 +120,7 @@ def main():
     app.add_handler(CommandHandler("scan", scan))
 
     logger.info("Starting NEXUS SCANNER...")
+
     app.run_polling()
 
 
