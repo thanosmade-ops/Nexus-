@@ -1,5 +1,8 @@
 
+import os
 import logging
+import sqlite3
+
 from telegram_bot import send_alert
 
 logger = logging.getLogger("NEXUS.SCANNER")
@@ -13,8 +16,28 @@ COUNTRIES = {
     "MX": "Mexico",
 }
 
-previous_data = {}
-sent_alerts = set()
+DB_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "nexus_data.db"
+)
+
+HIGH_VOLUME_CHANGE = float(os.getenv("HIGH_VOLUME_CHANGE", "2000"))
+CRITICAL_VOLUME_CHANGE = float(os.getenv("CRITICAL_VOLUME_CHANGE", "5000"))
+HIGH_ODDS_DROP = float(os.getenv("HIGH_ODDS_DROP", "5"))
+CRITICAL_ODDS_DROP = float(os.getenv("CRITICAL_ODDS_DROP", "8"))
+
+
+def get_connection():
+    connection = sqlite3.connect(DB_PATH, timeout=20)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS snapshots (
+            item_key TEXT PRIMARY KEY,
+            volume REAL NOT NULL,
+            odd REAL NOT NULL,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    return connection
 
 
 def get_team_names(event):
@@ -38,120 +61,173 @@ def get_country(event):
     if not isinstance(country, str):
         return None
 
-    country = country.upper()
-    return country if country in COUNTRIES else None
+    code = country.upper()
+    return code if code in COUNTRIES else None
 
 
 def analyze_events(events):
-    global previous_data
-
     if not isinstance(events, list):
-        return "🔴 Μη έγκυρα δεδομένα Betwatch."
+        return "🔴 Μη έγκυρη μορφή δεδομένων από Betwatch."
 
-    current_data = {}
+    connection = get_connection()
+    cursor = connection.cursor()
+
     supported_events = []
+    current_data = {}
+    signals = []
+
+    try:
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+
+            country_code = get_country(event)
+
+            if not country_code:
+                continue
+
+            match_id = str(event.get("match_id", ""))
+            if not match_id:
+                continue
+
+            match_name = get_team_names(event)
+            league = event.get("league", "Unknown league")
+
+            supported_events.append({
+                "name": match_name,
+                "country": COUNTRIES[country_code],
+                "league": league,
+            })
+
+            markets = event.get("markets", [])
+
+            if not isinstance(markets, list):
+                continue
+
+            for market in markets:
+                if not isinstance(market, dict):
+                    continue
+
+                if market.get("status") != "OPEN":
+                    continue
+
+                market_id = str(market.get("market_id", ""))
+                market_name = market.get("name", "Unknown market")
+
+                for runner in market.get("runners", []):
+                    if not isinstance(runner, dict):
+                        continue
+
+                    runner_id = str(runner.get("runner_id", ""))
+
+                    try:
+                        volume = float(runner.get("volume", 0))
+                        odd = float(runner.get("odd", 0))
+                    except (TypeError, ValueError):
+                        continue
+
+                    if not market_id or not runner_id or odd <= 0:
+                        continue
+
+                    key = f"{match_id}:{market_id}:{runner_id}"
+
+                    current_data[key] = {
+                        "volume": volume,
+                        "odd": odd,
+                    }
+
+                    cursor.execute(
+                        "SELECT volume, odd FROM snapshots WHERE item_key = ?",
+                        (key,)
+                    )
+                    old = cursor.fetchone()
+
+                    if old is None:
+                        continue
+
+                    old_volume, old_odd = old
+                    volume_change = volume - old_volume
+
+                    if volume_change <= 0 or old_odd <= 0:
+                        continue
+
+                    odds_drop = ((old_odd - odd) / old_odd) * 100
+
+                    level = None
+                    score = 0
+
+                    if (
+                        volume_change >= CRITICAL_VOLUME_CHANGE
+                        and odds_drop >= CRITICAL_ODDS_DROP
+                    ):
+                        level = "CRITICAL"
+                        score = 95
+
+                    elif (
+                        volume_change >= HIGH_VOLUME_CHANGE
+                        and odds_drop >= HIGH_ODDS_DROP
+                    ):
+                        level = "HIGH"
+                        score = 80
+
+                    if level:
+                        signals.append({
+                            "key": key,
+                            "match": match_name,
+                            "country": COUNTRIES[country_code],
+                            "score": score,
+                            "level": level,
+                            "details": (
+                                f"League: {league}\n"
+                                f"Market: {market_name}\n"
+                                f"Selection: {runner.get('name', 'Unknown')}\n"
+                                f"Previous volume: {old_volume:.2f}\n"
+                                f"Current volume: {volume:.2f}\n"
+                                f"Volume increase: +{volume_change:.2f}\n"
+                                f"Previous odds: {old_odd:.2f}\n"
+                                f"Current odds: {odd:.2f}\n"
+                                f"Odds drop: {odds_drop:.2f}%"
+                            )
+                        })
+
+        # Αποθήκευση των τελευταίων μετρήσεων για το επόμενο scan
+        for key, values in current_data.items():
+            cursor.execute("""
+                INSERT INTO snapshots (item_key, volume, odd, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(item_key) DO UPDATE SET
+                    volume = excluded.volume,
+                    odd = excluded.odd,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (key, values["volume"], values["odd"]))
+
+        connection.commit()
+
+    except Exception:
+        connection.rollback()
+        logger.exception("SCANNER DATABASE/ANALYSIS ERROR")
+        raise
+
+    finally:
+        connection.close()
+
     sent_count = 0
 
-    for event in events:
-        if not isinstance(event, dict):
-            continue
+    for signal in signals:
+        try:
+            success = send_alert(
+                match=signal["match"],
+                country=signal["country"],
+                risk_score=signal["score"],
+                risk_level=signal["level"],
+                details=signal["details"],
+            )
 
-        country_code = get_country(event)
+            if success:
+                sent_count += 1
 
-        if not country_code:
-            continue
-
-        match_id = str(event.get("match_id", ""))
-        match_name = get_team_names(event)
-        league = event.get("league", "Unknown league")
-
-        if not match_id:
-            continue
-
-        supported_events.append(
-            (match_name, COUNTRIES[country_code], league)
-        )
-
-        for market in event.get("markets", []):
-            if not isinstance(market, dict):
-                continue
-
-            if market.get("status") != "OPEN":
-                continue
-
-            market_id = str(market.get("market_id", ""))
-
-            for runner in market.get("runners", []):
-                if not isinstance(runner, dict):
-                    continue
-
-                runner_id = str(runner.get("runner_id", ""))
-
-                try:
-                    volume = float(runner.get("volume", 0))
-                    odd = float(runner.get("odd", 0))
-                except (TypeError, ValueError):
-                    continue
-
-                if not market_id or not runner_id or odd <= 0:
-                    continue
-
-                key = f"{match_id}:{market_id}:{runner_id}"
-
-                current_data[key] = {
-                    "volume": volume,
-                    "odd": odd,
-                }
-
-                old = previous_data.get(key)
-
-                if old is None:
-                    continue
-
-                volume_change = volume - old["volume"]
-
-                if volume_change <= 0 or old["odd"] <= 0:
-                    continue
-
-                odds_drop = (
-                    (old["odd"] - odd) / old["odd"]
-                ) * 100
-
-                level = None
-                score = 0
-
-                if volume_change >= 5000 and odds_drop >= 8:
-                    level = "CRITICAL"
-                    score = 95
-                elif volume_change >= 2000 and odds_drop >= 5:
-                    level = "HIGH"
-                    score = 80
-
-                if not level or key in sent_alerts:
-                    continue
-
-                details = (
-                    f"League: {league}\n"
-                    f"Market: {market.get('name', 'Unknown')}\n"
-                    f"Selection: {runner.get('name', 'Unknown')}\n"
-                    f"Volume increase: +{volume_change:.2f}\n"
-                    f"Odds: {old['odd']:.2f} → {odd:.2f}\n"
-                    f"Odds drop: {odds_drop:.2f}%"
-                )
-
-                success = send_alert(
-                    match=match_name,
-                    country=COUNTRIES[country_code],
-                    risk_score=score,
-                    risk_level=level,
-                    details=details,
-                )
-
-                if success:
-                    sent_alerts.add(key)
-                    sent_count += 1
-
-    previous_data = current_data
+        except Exception:
+            logger.exception("ALERT SENDING FAILED")
 
     lines = [
         "🚀 NEXUS SCANNER REPORT",
@@ -161,25 +237,23 @@ def analyze_events(events):
         "",
     ]
 
-    for name, country, league in supported_events[:15]:
+    for event in supported_events[:15]:
         lines.extend([
-            f"⚽ {name}",
-            f"🌍 {country}",
-            f"🏆 {league}",
+            f"⚽ {event['name']}",
+            f"🌍 {event['country']}",
+            f"🏆 {event['league']}",
             "",
         ])
 
     if not supported_events:
-        lines.append("Δεν βρέθηκαν αγώνες στις επιλεγμένες χώρες.")
+        lines.append("Δεν βρέθηκαν αγώνες στις 6 επιλεγμένες χώρες.")
 
-    if not sent_count:
+    if not signals:
         lines.append(
             "📊 Δεν εντοπίστηκε νέα κίνηση που να περνάει "
-            "τα αρχικά όρια ειδοποίησης."
+            "τα όρια ειδοποίησης."
         )
 
-    lines.append(
-        "📡 Οι μετρήσεις αποθηκεύτηκαν για το επόμενο scan."
-    )
+    lines.append("💾 Οι μετρήσεις αποθηκεύτηκαν στη βάση δεδομένων.")
 
     return "\n".join(lines)
