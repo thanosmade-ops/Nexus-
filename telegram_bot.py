@@ -5,11 +5,7 @@ import requests
 
 logger = logging.getLogger("NEXUS.TELEGRAM")
 
-BOT_TOKEN = (
-    os.getenv("BOT_TOKEN")
-    or os.getenv("TELEGRAM_BOT_TOKEN")
-)
-
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
@@ -19,22 +15,12 @@ def send_alert(match, country, risk_score, risk_level, details):
         logger.error("TELEGRAM CREDENTIALS MISSING")
         return False
 
-    levels = {
-        "LOW": "🟢 ΑΔΥΝΑΜΟ",
-        "MEDIUM": "🟡 ΜΕΤΡΙΟ",
-        "HIGH": "🔴 ΔΥΝΑΤΟ",
-        "CRITICAL": "🔴 ΠΟΛΥ ΔΥΝΑΤΟ",
-    }
-
-    level = levels.get(risk_level, "🟡 ΜΕΤΡΙΟ")
-
     message = (
-        "🚨 NEXUS ALERT\n\n"
-        f"{level} | {risk_score}/100\n\n"
-        f"⚽ {match}\n"
-        f"🌍 {country}\n\n"
+        "⚽ NEXUS MARKET ALERT\n\n"
+        f"🌍 {country}\n"
+        f"🏟️ {match}\n"
+        "🔢 Score: —\n"
         f"{details}\n\n"
-        "━━━━━━━━━━━━━━\n"
         "NEXUS SCANNER"
     )
 
@@ -59,13 +45,10 @@ def send_alert(match, country, risk_score, risk_level, details):
             )
             return False
 
-        logger.info("ALERT SENT: %s", match)
+        logger.info("MARKET ALERT SENT: %s", match)
         return True
 
-    except requests.RequestException:
-        logger.exception("TELEGRAM CONNECTION FAILED")
+    except Exception:
+        logger.exception("TELEGRAM ALERT FAILED")
         return False
 
-    except Exception:
-        logger.exception("TELEGRAM ERROR")
-        return False
