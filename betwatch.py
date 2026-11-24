@@ -2,11 +2,12 @@
 import os
 import logging
 import requests
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("BETWATCH")
 
 API_KEY = os.getenv("BETWATCH_API_KEY")
 BASE_URL = os.getenv(
@@ -15,44 +16,53 @@ BASE_URL = os.getenv(
 ).rstrip("/")
 
 
-def get_headers():
+def get_live_events():
     if not API_KEY:
-        raise ValueError("Missing BETWATCH_API_KEY")
+        logger.error("BETWATCH_API_KEY NOT FOUND")
+        return None
 
-    return {
+    url = f"{BASE_URL}/football/live"
+
+    headers = {
         "Authorization": f"Bearer {API_KEY}",
         "Accept": "application/json"
     }
 
-
-def get_live_events():
-    url = f"{BASE_URL}/football/live"
-
     try:
+        logger.info("BETWATCH: Sending API request")
+
         response = requests.get(
             url,
-            headers=get_headers(),
+            headers=headers,
             timeout=20
         )
 
-        response.raise_for_status()
+        logger.info(
+            "BETWATCH HTTP STATUS: %s",
+            response.status_code
+        )
+
+        if response.status_code != 200:
+            logger.error(
+                "BETWATCH ERROR RESPONSE: %s",
+                response.text[:1000]
+            )
+            return None
+
         data = response.json()
 
-        logger.info("Betwatch live data received")
+        logger.info("BETWATCH CONNECTION SUCCESS")
         return data
 
     except requests.RequestException:
-        logger.exception("Betwatch API request failed")
+        logger.exception("BETWATCH CONNECTION ERROR")
+        return None
+
+    except ValueError:
+        logger.exception("BETWATCH INVALID JSON RESPONSE")
         return None
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-
-    events = get_live_events()
-
-    if events is not None:
-        print("BETWATCH CONNECTION RESPONSE:")
-        print(events)
-    else:
-        print("BETWATCH CONNECTION FAILED")
+    get_live_events()
