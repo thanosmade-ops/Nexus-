@@ -2,6 +2,7 @@
 import os
 import logging
 import sqlite3
+import math
 
 from telegram_bot import send_alert
 
@@ -29,6 +30,7 @@ CRITICAL_ODDS_DROP = float(os.getenv("CRITICAL_ODDS_DROP", "8"))
 
 def get_connection():
     connection = sqlite3.connect(DB_PATH, timeout=20)
+
     connection.execute("""
         CREATE TABLE IF NOT EXISTS snapshots (
             item_key TEXT PRIMARY KEY,
@@ -37,6 +39,7 @@ def get_connection():
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
     return connection
 
 
@@ -65,7 +68,108 @@ def get_country(event):
     return code if code in COUNTRIES else None
 
 
+def safe_float(value, default=0):
+    try:
+        result = float(value)
+
+        if not math.isfinite(result):
+            return default
+
+        return result
+
+    except (TypeError, ValueError):
+        return default
+
+
+def analyze_runner(
+    old_volume,
+    old_odd,
+    volume,
+    odd
+):
+    volume_change = volume - old_volume
+
+    odds_drop = (
+        (old_odd - odd) / old_odd
+    ) * 100 if old_odd > 0 else 0
+
+    reasons = []
+    level = None
+    score = 0
+
+    # Συνδυασμός μεγάλου τζίρου και πτώσης απόδοσης
+    if (
+        volume_change >= CRITICAL_VOLUME_CHANGE
+        and odds_drop >= CRITICAL_ODDS_DROP
+    ):
+        level = "CRITICAL"
+        score = 95
+        reasons.append("CRITICAL VOLUME + ODDS MOVEMENT")
+
+    elif (
+        volume_change >= HIGH_VOLUME_CHANGE
+        and odds_drop >= HIGH_ODDS_DROP
+    ):
+        level = "HIGH"
+        score = 80
+        reasons.append("HIGH VOLUME + ODDS MOVEMENT")
+
+    # Ανεξάρτητος έλεγχος πτώσης αποδόσεων
+    if odds_drop >= CRITICAL_ODDS_DROP:
+        if level != "CRITICAL":
+            level = "CRITICAL"
+            score = max(score, 90)
+
+        reasons.append("CRITICAL ODDS DROP")
+
+    elif odds_drop >= HIGH_ODDS_DROP:
+        if level is None:
+            level = "HIGH"
+            score = 75
+
+        reasons.append("HIGH ODDS DROP")
+
+    # Ανεξάρτητος έλεγχος αύξησης τζίρου
+    if volume_change >= CRITICAL_VOLUME_CHANGE:
+        if level != "CRITICAL":
+            level = "CRITICAL"
+            score = max(score, 90)
+
+        reasons.append("CRITICAL VOLUME INCREASE")
+
+    elif volume_change >= HIGH_VOLUME_CHANGE:
+        if level is None:
+            level = "HIGH"
+            score = 75
+
+        reasons.append("HIGH VOLUME INCREASE")
+
+    if not level:
+        return None
+
+    if odds_drop > 0:
+        direction = "ODDS SHORTENING"
+        candidate = "Η συγκεκριμένη επιλογή παρουσιάζει πτώση απόδοσης."
+    elif odds_drop < 0:
+        direction = "ODDS DRIFT"
+        candidate = "Η συγκεκριμένη επιλογή παρουσιάζει άνοδο απόδοσης."
+    else:
+        direction = "NO ODDS MOVEMENT"
+        candidate = "Δεν υπάρχει επιβεβαιωμένη κατεύθυνση απόδοσης."
+
+    return {
+        "level": level,
+        "score": score,
+        "volume_change": volume_change,
+        "odds_drop": odds_drop,
+        "direction": direction,
+        "candidate": candidate,
+        "reasons": list(dict.fromkeys(reasons)),
+    }
+
+
 def analyze_events(events):
+
     if not isinstance(events, list):
         return "🔴 Μη έγκυρη μορφή δεδομένων από Betwatch."
 
@@ -76,8 +180,13 @@ def analyze_events(events):
     current_data = {}
     signals = []
 
+    baseline_count = 0
+    checked_runners = 0
+
     try:
+
         for event in events:
+
             if not isinstance(event, dict):
                 continue
 
@@ -87,6 +196,7 @@ def analyze_events(events):
                 continue
 
             match_id = str(event.get("match_id", ""))
+
             if not match_id:
                 continue
 
@@ -105,28 +215,32 @@ def analyze_events(events):
                 continue
 
             for market in markets:
+
                 if not isinstance(market, dict):
                     continue
 
-                if market.get("status") != "OPEN":
+                if str(market.get("status", "")).upper() != "OPEN":
                     continue
 
                 market_id = str(market.get("market_id", ""))
                 market_name = market.get("name", "Unknown market")
 
-                for runner in market.get("runners", []):
+                runners = market.get("runners", [])
+
+                if not market_id or not isinstance(runners, list):
+                    continue
+
+                for runner in runners:
+
                     if not isinstance(runner, dict):
                         continue
 
                     runner_id = str(runner.get("runner_id", ""))
 
-                    try:
-                        volume = float(runner.get("volume", 0))
-                        odd = float(runner.get("odd", 0))
-                    except (TypeError, ValueError):
-                        continue
+                    volume = safe_float(runner.get("volume"))
+                    odd = safe_float(runner.get("odd"))
 
-                    if not market_id or not runner_id or odd <= 0:
+                    if not runner_id or odd <= 1:
                         continue
 
                     key = f"{match_id}:{market_id}:{runner_id}"
@@ -137,69 +251,89 @@ def analyze_events(events):
                     }
 
                     cursor.execute(
-                        "SELECT volume, odd FROM snapshots WHERE item_key = ?",
+                        """
+                        SELECT volume, odd
+                        FROM snapshots
+                        WHERE item_key = ?
+                        """,
                         (key,)
                     )
+
                     old = cursor.fetchone()
 
                     if old is None:
+                        baseline_count += 1
                         continue
 
                     old_volume, old_odd = old
-                    volume_change = volume - old_volume
 
-                    if volume_change <= 0 or old_odd <= 0:
+                    checked_runners += 1
+
+                    result = analyze_runner(
+                        old_volume,
+                        old_odd,
+                        volume,
+                        odd
+                    )
+
+                    if not result:
                         continue
 
-                    odds_drop = ((old_odd - odd) / old_odd) * 100
+                    selection = runner.get("name", "Unknown")
 
-                    level = None
-                    score = 0
+                    details = (
+                        f"🏆 League: {league}\n"
+                        f"📊 Market: {market_name}\n"
+                        f"🎯 Selection: {selection}\n\n"
 
-                    if (
-                        volume_change >= CRITICAL_VOLUME_CHANGE
-                        and odds_drop >= CRITICAL_ODDS_DROP
-                    ):
-                        level = "CRITICAL"
-                        score = 95
+                        f"📈 Previous volume: {old_volume:.2f}\n"
+                        f"📈 Current volume: {volume:.2f}\n"
+                        f"💰 Volume increase: "
+                        f"+{result['volume_change']:.2f}\n\n"
 
-                    elif (
-                        volume_change >= HIGH_VOLUME_CHANGE
-                        and odds_drop >= HIGH_ODDS_DROP
-                    ):
-                        level = "HIGH"
-                        score = 80
+                        f"📉 Previous odds: {old_odd:.2f}\n"
+                        f"📉 Current odds: {odd:.2f}\n"
+                        f"📊 Odds movement: "
+                        f"{result['odds_drop']:.2f}%\n\n"
 
-                    if level:
-                        signals.append({
-                            "key": key,
-                            "match": match_name,
-                            "country": COUNTRIES[country_code],
-                            "score": score,
-                            "level": level,
-                            "details": (
-                                f"League: {league}\n"
-                                f"Market: {market_name}\n"
-                                f"Selection: {runner.get('name', 'Unknown')}\n"
-                                f"Previous volume: {old_volume:.2f}\n"
-                                f"Current volume: {volume:.2f}\n"
-                                f"Volume increase: +{volume_change:.2f}\n"
-                                f"Previous odds: {old_odd:.2f}\n"
-                                f"Current odds: {odd:.2f}\n"
-                                f"Odds drop: {odds_drop:.2f}%"
-                            )
-                        })
+                        f"🚨 Signal: {', '.join(result['reasons'])}\n"
+                        f"📡 Direction: {result['direction']}\n"
+                        f"🎯 Analysis: {result['candidate']}\n"
+                    )
 
-        # Αποθήκευση των τελευταίων μετρήσεων για το επόμενο scan
+                    signals.append({
+                        "match": match_name,
+                        "country": COUNTRIES[country_code],
+                        "score": result["score"],
+                        "level": result["level"],
+                        "details": details,
+                        "market": market_name,
+                        "selection": selection,
+                        "direction": result["direction"],
+                    })
+
+        # Αποθήκευση τελευταίων μετρήσεων
         for key, values in current_data.items():
+
             cursor.execute("""
-                INSERT INTO snapshots (item_key, volume, odd, updated_at)
+                INSERT INTO snapshots (
+                    item_key,
+                    volume,
+                    odd,
+                    updated_at
+                )
                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+
                 ON CONFLICT(item_key) DO UPDATE SET
                     volume = excluded.volume,
                     odd = excluded.odd,
                     updated_at = CURRENT_TIMESTAMP
-            """, (key, values["volume"], values["odd"]))
+
+            """, (
+                key,
+                values["volume"],
+                values["odd"]
+            ))
 
         connection.commit()
 
@@ -211,9 +345,11 @@ def analyze_events(events):
     finally:
         connection.close()
 
+    # Αποστολή Telegram alerts
     sent_count = 0
 
     for signal in signals:
+
         try:
             success = send_alert(
                 match=signal["match"],
@@ -229,31 +365,51 @@ def analyze_events(events):
         except Exception:
             logger.exception("ALERT SENDING FAILED")
 
+    # Δημιουργία αναφοράς
     lines = [
         "🚀 NEXUS SCANNER REPORT",
         "",
         f"🌍 Αγώνες στις 6 χώρες: {len(supported_events)}",
+        f"🔎 Runners που ελέγχθηκαν: {checked_runners}",
+        f"🆕 Νέες μετρήσεις: {baseline_count}",
+        f"📡 Σήματα που εντοπίστηκαν: {len(signals)}",
         f"🚨 Alerts που στάλθηκαν: {sent_count}",
         "",
     ]
 
-    for event in supported_events[:15]:
+    # Παρουσίαση σημάτων
+    if signals:
+
+        lines.append("🚨 DETECTED MARKET MOVEMENTS")
+        lines.append("")
+
+        for signal in signals[:10]:
+
+            lines.extend([
+                f"⚽ {signal['match']}",
+                f"🌍 {signal['country']}",
+                f"📊 Market: {signal['market']}",
+                f"🎯 Selection: {signal['selection']}",
+                f"📡 Direction: {signal['direction']}",
+                f"⚠️ Risk: {signal['level']} ({signal['score']})",
+                "",
+            ])
+
+    else:
+
         lines.extend([
-            f"⚽ {event['name']}",
-            f"🌍 {event['country']}",
-            f"🏆 {event['league']}",
+            "📊 Δεν εντοπίστηκαν νέα σήματα.",
+            "ℹ️ Οι μετρήσεις βάσης καταγράφηκαν για μελλοντική σύγκριση.",
             "",
         ])
 
     if not supported_events:
-        lines.append("Δεν βρέθηκαν αγώνες στις 6 επιλεγμένες χώρες.")
-
-    if not signals:
         lines.append(
-            "📊 Δεν εντοπίστηκε νέα κίνηση που να περνάει "
-            "τα όρια ειδοποίησης."
+            "Δεν βρέθηκαν αγώνες στις 6 επιλεγμένες χώρες."
         )
 
-    lines.append("💾 Οι μετρήσεις αποθηκεύτηκαν στη βάση δεδομένων.")
+    lines.append(
+        "💾 Οι μετρήσεις αποθηκεύτηκαν στη βάση δεδομένων."
+    )
 
     return "\n".join(lines)
