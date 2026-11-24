@@ -22,10 +22,15 @@ DB_PATH = os.path.join(
     "nexus_data.db"
 )
 
-HIGH_VOLUME_CHANGE = float(os.getenv("HIGH_VOLUME_CHANGE", "2000"))
-CRITICAL_VOLUME_CHANGE = float(os.getenv("CRITICAL_VOLUME_CHANGE", "5000"))
-HIGH_ODDS_DROP = float(os.getenv("HIGH_ODDS_DROP", "5"))
-CRITICAL_ODDS_DROP = float(os.getenv("CRITICAL_ODDS_DROP", "8"))
+MIN_ALERT_ODDS = float(os.getenv("MIN_ALERT_ODDS", "1.70"))
+
+LOW_VOLUME = float(os.getenv("LOW_VOLUME_CHANGE", "1000"))
+MEDIUM_VOLUME = float(os.getenv("HIGH_VOLUME_CHANGE", "2000"))
+CRITICAL_VOLUME = float(os.getenv("CRITICAL_VOLUME_CHANGE", "5000"))
+
+LOW_DROP = float(os.getenv("LOW_ODDS_DROP", "3"))
+MEDIUM_DROP = float(os.getenv("HIGH_ODDS_DROP", "5"))
+CRITICAL_DROP = float(os.getenv("CRITICAL_ODDS_DROP", "8"))
 
 
 def get_connection():
@@ -41,6 +46,14 @@ def get_connection():
     """)
 
     return connection
+
+
+def safe_float(value, default=0):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def get_team_names(event):
@@ -68,94 +81,55 @@ def get_country(event):
     return code if code in COUNTRIES else None
 
 
-def safe_float(value, default=0):
-    try:
-        result = float(value)
+def analyze_runner(old_volume, old_odd, volume, odd):
 
-        if not math.isfinite(result):
-            return default
+    if old_odd <= 0 or odd < MIN_ALERT_ODDS:
+        return None
 
-        return result
-
-    except (TypeError, ValueError):
-        return default
-
-
-def analyze_runner(
-    old_volume,
-    old_odd,
-    volume,
-    odd
-):
     volume_change = volume - old_volume
 
     odds_drop = (
         (old_odd - odd) / old_odd
-    ) * 100 if old_odd > 0 else 0
+    ) * 100
 
     reasons = []
-    level = None
-    score = 0
 
-    # Συνδυασμός μεγάλου τζίρου και πτώσης απόδοσης
+    # ΚΟΚΚΙΝΟ: πολύ ισχυρή ένδειξη
     if (
-        volume_change >= CRITICAL_VOLUME_CHANGE
-        and odds_drop >= CRITICAL_ODDS_DROP
+        odds_drop >= CRITICAL_DROP
+        or volume_change >= CRITICAL_VOLUME
     ):
         level = "CRITICAL"
-        score = 95
-        reasons.append("CRITICAL VOLUME + ODDS MOVEMENT")
+        score = 90
+        reasons.append("CRITICAL MOVEMENT")
 
+    # ΚΙΤΡΙΝΟ: μέτρια ένδειξη
     elif (
-        volume_change >= HIGH_VOLUME_CHANGE
-        and odds_drop >= HIGH_ODDS_DROP
+        odds_drop >= MEDIUM_DROP
+        or volume_change >= MEDIUM_VOLUME
     ):
         level = "HIGH"
-        score = 80
-        reasons.append("HIGH VOLUME + ODDS MOVEMENT")
+        score = 75
+        reasons.append("MEDIUM MOVEMENT")
 
-    # Ανεξάρτητος έλεγχος πτώσης αποδόσεων
-    if odds_drop >= CRITICAL_ODDS_DROP:
-        if level != "CRITICAL":
-            level = "CRITICAL"
-            score = max(score, 90)
+    # ΠΡΑΣΙΝΟ: ασθενέστερη ένδειξη
+    elif (
+        odds_drop >= LOW_DROP
+        or volume_change >= LOW_VOLUME
+    ):
+        level = "LOW"
+        score = 55
+        reasons.append("LOW MOVEMENT")
 
-        reasons.append("CRITICAL ODDS DROP")
-
-    elif odds_drop >= HIGH_ODDS_DROP:
-        if level is None:
-            level = "HIGH"
-            score = 75
-
-        reasons.append("HIGH ODDS DROP")
-
-    # Ανεξάρτητος έλεγχος αύξησης τζίρου
-    if volume_change >= CRITICAL_VOLUME_CHANGE:
-        if level != "CRITICAL":
-            level = "CRITICAL"
-            score = max(score, 90)
-
-        reasons.append("CRITICAL VOLUME INCREASE")
-
-    elif volume_change >= HIGH_VOLUME_CHANGE:
-        if level is None:
-            level = "HIGH"
-            score = 75
-
-        reasons.append("HIGH VOLUME INCREASE")
-
-    if not level:
+    else:
         return None
 
     if odds_drop > 0:
-        direction = "ODDS SHORTENING"
-        candidate = "Η συγκεκριμένη επιλογή παρουσιάζει πτώση απόδοσης."
+        direction = "ΠΤΩΣΗ ΑΠΟΔΟΣΗΣ"
     elif odds_drop < 0:
-        direction = "ODDS DRIFT"
-        candidate = "Η συγκεκριμένη επιλογή παρουσιάζει άνοδο απόδοσης."
+        direction = "ΑΝΟΔΟΣ ΑΠΟΔΟΣΗΣ"
     else:
-        direction = "NO ODDS MOVEMENT"
-        candidate = "Δεν υπάρχει επιβεβαιωμένη κατεύθυνση απόδοσης."
+        direction = "ΣΤΑΘΕΡΗ ΑΠΟΔΟΣΗ"
 
     return {
         "level": level,
@@ -163,15 +137,14 @@ def analyze_runner(
         "volume_change": volume_change,
         "odds_drop": odds_drop,
         "direction": direction,
-        "candidate": candidate,
-        "reasons": list(dict.fromkeys(reasons)),
+        "reasons": reasons,
     }
 
 
 def analyze_events(events):
 
     if not isinstance(events, list):
-        return "🔴 Μη έγκυρη μορφή δεδομένων από Betwatch."
+        return "🔴 Μη έγκυρα δεδομένα."
 
     connection = get_connection()
     cursor = connection.cursor()
@@ -180,8 +153,9 @@ def analyze_events(events):
     current_data = {}
     signals = []
 
-    baseline_count = 0
     checked_runners = 0
+    filtered_odds = 0
+    baseline_count = 0
 
     try:
 
@@ -250,6 +224,11 @@ def analyze_events(events):
                         "odd": odd,
                     }
 
+                    # Κάτω από 1.70 δεν επιτρέπεται alert
+                    if odd < MIN_ALERT_ODDS:
+                        filtered_odds += 1
+                        continue
+
                     cursor.execute(
                         """
                         SELECT volume, odd
@@ -281,24 +260,18 @@ def analyze_events(events):
 
                     selection = runner.get("name", "Unknown")
 
+                    # Σύντομο Telegram alert
                     details = (
-                        f"🏆 League: {league}\n"
-                        f"📊 Market: {market_name}\n"
-                        f"🎯 Selection: {selection}\n\n"
-
-                        f"📈 Previous volume: {old_volume:.2f}\n"
-                        f"📈 Current volume: {volume:.2f}\n"
-                        f"💰 Volume increase: "
-                        f"+{result['volume_change']:.2f}\n\n"
-
-                        f"📉 Previous odds: {old_odd:.2f}\n"
-                        f"📉 Current odds: {odd:.2f}\n"
-                        f"📊 Odds movement: "
-                        f"{result['odds_drop']:.2f}%\n\n"
-
-                        f"🚨 Signal: {', '.join(result['reasons'])}\n"
-                        f"📡 Direction: {result['direction']}\n"
-                        f"🎯 Analysis: {result['candidate']}\n"
+                        f"🏆 {league}\n"
+                        f"📊 {market_name}\n"
+                        f"🎯 Επιλογή: {selection}\n\n"
+                        f"💰 Τζίρος: {volume:,.2f}\n"
+                        f"📈 Μεταβολή τζίρου: "
+                        f"+{result['volume_change']:,.2f}\n\n"
+                        f"📉 Απόδοση: {old_odd:.2f} → {odd:.2f}\n"
+                        f"📊 Κίνηση: "
+                        f"{result['odds_drop']:+.2f}%\n"
+                        f"📡 {result['direction']}"
                     )
 
                     signals.append({
@@ -307,12 +280,9 @@ def analyze_events(events):
                         "score": result["score"],
                         "level": result["level"],
                         "details": details,
-                        "market": market_name,
-                        "selection": selection,
-                        "direction": result["direction"],
                     })
 
-        # Αποθήκευση τελευταίων μετρήσεων
+        # Αποθήκευση νέων μετρήσεων
         for key, values in current_data.items():
 
             cursor.execute("""
@@ -328,7 +298,6 @@ def analyze_events(events):
                     volume = excluded.volume,
                     odd = excluded.odd,
                     updated_at = CURRENT_TIMESTAMP
-
             """, (
                 key,
                 values["volume"],
@@ -339,13 +308,13 @@ def analyze_events(events):
 
     except Exception:
         connection.rollback()
-        logger.exception("SCANNER DATABASE/ANALYSIS ERROR")
+        logger.exception("SCANNER ERROR")
         raise
 
     finally:
         connection.close()
 
-    # Αποστολή Telegram alerts
+    # Αποστολή alerts
     sent_count = 0
 
     for signal in signals:
@@ -363,53 +332,46 @@ def analyze_events(events):
                 sent_count += 1
 
         except Exception:
-            logger.exception("ALERT SENDING FAILED")
+            logger.exception("ALERT FAILED")
 
-    # Δημιουργία αναφοράς
+    # Report
     lines = [
         "🚀 NEXUS SCANNER REPORT",
         "",
-        f"🌍 Αγώνες στις 6 χώρες: {len(supported_events)}",
-        f"🔎 Runners που ελέγχθηκαν: {checked_runners}",
+        f"🌍 Αγώνες: {len(supported_events)}",
+        f"🔎 Runners checked: {checked_runners}",
         f"🆕 Νέες μετρήσεις: {baseline_count}",
-        f"📡 Σήματα που εντοπίστηκαν: {len(signals)}",
-        f"🚨 Alerts που στάλθηκαν: {sent_count}",
+        f"🚫 Αποδόσεις κάτω από 1.70: {filtered_odds}",
+        f"📡 Σήματα: {len(signals)}",
+        f"🚨 Alerts sent: {sent_count}",
         "",
     ]
 
-    # Παρουσίαση σημάτων
     if signals:
-
-        lines.append("🚨 DETECTED MARKET MOVEMENTS")
-        lines.append("")
+        lines.append("📊 DETECTED SIGNALS")
 
         for signal in signals[:10]:
+            emoji = (
+                "🔴" if signal["level"] == "CRITICAL"
+                else "🟡" if signal["level"] == "HIGH"
+                else "🟢"
+            )
 
-            lines.extend([
-                f"⚽ {signal['match']}",
-                f"🌍 {signal['country']}",
-                f"📊 Market: {signal['market']}",
-                f"🎯 Selection: {signal['selection']}",
-                f"📡 Direction: {signal['direction']}",
-                f"⚠️ Risk: {signal['level']} ({signal['score']})",
-                "",
-            ])
+            lines.append(
+                f"{emoji} {signal['match']} "
+                f"({signal['score']}/100)"
+            )
 
     else:
-
-        lines.extend([
-            "📊 Δεν εντοπίστηκαν νέα σήματα.",
-            "ℹ️ Οι μετρήσεις βάσης καταγράφηκαν για μελλοντική σύγκριση.",
-            "",
-        ])
+        lines.append("📊 Δεν εντοπίστηκαν νέα σήματα.")
 
     if not supported_events:
-        lines.append(
-            "Δεν βρέθηκαν αγώνες στις 6 επιλεγμένες χώρες."
-        )
+        lines.append("Δεν βρέθηκαν αγώνες στις 6 χώρες.")
 
-    lines.append(
-        "💾 Οι μετρήσεις αποθηκεύτηκαν στη βάση δεδομένων."
-    )
+    lines.extend([
+        "",
+        "💾 Database updated.",
+        "NEXUS SCANNER"
+    ])
 
     return "\n".join(lines)
