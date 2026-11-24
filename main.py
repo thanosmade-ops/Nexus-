@@ -1,7 +1,7 @@
 
 import os
 import logging
-
+from dotenv import load_dotenv
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -9,10 +9,8 @@ from telegram.ext import (
     ContextTypes
 )
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
-)
+load_dotenv()
+logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.getenv("BOT_TOKEN")
 
@@ -20,7 +18,7 @@ TOKEN = os.getenv("BOT_TOKEN")
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🚀 Καλώς ήρθες στο NEXUS SCANNER!\n\n"
-        "Το σύστημα είναι ενεργό.\n"
+        "Το σύστημα ξεκίνησε.\n"
         "Χρησιμοποίησε /help για τις εντολές."
     )
 
@@ -36,16 +34,15 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🟢 NEXUS TELEGRAM: ONLINE\n"
-        "📡 Scanner: Αναμονή σύνδεσης\n"
+        "🟢 Telegram: Συνδεδεμένο\n"
         "🌍 Χώρες: CO, PY, IN, GR, EC, MX\n"
-        "⏱ Έλεγχος: 60 δευτερόλεπτα (στόχος)"
+        "📡 Scanner: Αναμονή σύνδεσης API"
     )
 
 
 def main():
     if not TOKEN:
-        raise ValueError("Δεν έχει οριστεί το BOT_TOKEN")
+        raise ValueError("Δεν βρέθηκε το BOT_TOKEN στο .env")
 
     app = Application.builder().token(TOKEN).build()
 
@@ -53,8 +50,7 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("status", status))
 
-    logging.info("NEXUS SCANNER STARTED")
-
+    print("NEXUS SCANNER started!")
     app.run_polling()
 
 
