@@ -1,0 +1,29 @@
+
+name: NEXUS SCANNER
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install requirements
+        run: pip install -r requirements.txt
+
+      - name: Start NEXUS
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BETWATCH_API_KEY: ${{ secrets.BETWATCH_API_KEY }}
+          BETWATCH_BASE_URL: ${{ secrets.BETWATCH_BASE_URL }}
+        run: python main.py
