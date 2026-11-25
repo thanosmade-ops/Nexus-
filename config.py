@@ -1,7 +1,4 @@
-
-# ==================================
-# NEXUS SCANNER - CONFIGURATION
-# ==================================
+"""Central configuration for NEXUS SCANNER."""
 
 COUNTRIES = {
     "CO": "Colombia",
@@ -14,33 +11,23 @@ COUNTRIES = {
     "KE": "Kenya",
 }
 
-# Scanner settings
 SCAN_INTERVAL = 60
+REQUEST_TIMEOUT = 25
 
-# Odds movement detection
+# Matched volume thresholds (same unit/currency returned by Betwatch).
+MIN_VOLUME = 800.0
+REPEAT_VOLUME = 1000.0
+MIN_ODDS = 1.70
+MIN_MARKET_SHARE = 0.80
+
+# Odds movement between consecutive scanner observations.
 ODDS_DROP_WARNING = 8.0
 ODDS_DROP_CRITICAL = 15.0
 
-# Market monitoring
-MONITOR_MARKETS = [
-    "1X2",
-    "Over/Under",
-    "Asian Handicap",
-]
-
-# Suspicious activity thresholds
-MIN_ODDS_MOVEMENT = 5.0
-HIGH_RISK_SCORE = 75
-CRITICAL_RISK_SCORE = 90
-
-# Alert settings
+# Alerts are deliberately limited to avoid flooding Telegram.
+ALERT_COOLDOWN_MINUTES = 15
+ALERT_LEVELS = ("HIGH", "CRITICAL")
 ENABLE_TELEGRAM_ALERTS = True
-ALERT_LEVELS = [
-    "HIGH",
-    "CRITICAL",
-]
 
-# Logging
 LOG_LEVEL = "INFO"
-
-print("NEXUS SCANNER CONFIG LOADED")
+DB_FILENAME = "nexus_data.db"

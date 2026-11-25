@@ -1,152 +1,86 @@
-
-import os
-import json
 import logging
+import os
 import requests
 from dotenv import load_dotenv
 
+from config import COUNTRIES, REQUEST_TIMEOUT
+
 load_dotenv()
-
 logger = logging.getLogger("BETWATCH")
-
 API_KEY = os.getenv("BETWATCH_API_KEY")
+BASE_URL = os.getenv("BETWATCH_BASE_URL", "https://api.betwatch.fr/api/v1").rstrip("/")
 
-BASE_URL = os.getenv(
-    "BETWATCH_BASE_URL",
-    "https://api.betwatch.fr/api/v1"
-).rstrip("/")
 
-COUNTRIES = {
-    "CO": "Colombia",
-    "PY": "Paraguay",
-    "IN": "India",
-    "GR": "Greece",
-    "EC": "Ecuador",
-    "MX": "Mexico",
-}
+def _extract_events(data):
+    """Betwatch currently documents a root list; accept common wrapped forms too."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("data", "events", "matches", "results"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return value
+        # Some APIs wrap the actual list one level deeper.
+        nested = data.get("data")
+        if isinstance(nested, dict):
+            for key in ("events", "matches", "results"):
+                if isinstance(nested.get(key), list):
+                    return nested[key]
+    raise ValueError("Unrecognized Betwatch response format")
 
 
 def get_live_events():
-
     if not API_KEY:
-        logger.error("BETWATCH_API_KEY NOT FOUND")
+        logger.error("BETWATCH_API_KEY is missing")
         return None
 
     url = f"{BASE_URL}/football/live"
-
-    headers = {
-        "Authorization": f"Token {API_KEY}",
-        "Accept": "application/json"
-    }
-
+    headers = {"Authorization": f"Token {API_KEY}", "Accept": "application/json"}
     try:
-        logger.info("BETWATCH: Connecting...")
-
-        response = requests.get(
-            url,
-            headers=headers,
-            timeout=30
-        )
-
-        logger.info(
-            "BETWATCH HTTP STATUS: %s",
-            response.status_code
-        )
-
-        if response.status_code != 200:
-            logger.error(
-                "BETWATCH ERROR: %s",
-                response.text[:1000]
-            )
+        response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+        if response.status_code == 429:
+            logger.warning("Betwatch rate limit reached (HTTP 429)")
             return None
-
-        data = response.json()
-
-        # Εντοπισμός λίστας αγώνων
-        if isinstance(data, list):
-            events = data
-        elif isinstance(data, dict):
-            events = None
-
-            for key in ("data", "events", "matches", "results"):
-                if isinstance(data.get(key), list):
-                    events = data[key]
-                    break
-
-            if events is None:
-                events = [data]
-        else:
-            logger.error("UNKNOWN BETWATCH RESPONSE FORMAT")
-            return None
-
-        logger.info("BETWATCH CONNECTION SUCCESS")
-        logger.info("TOTAL EVENTS: %s", len(events))
-
-        # Εμφάνιση δομής δεδομένων για έλεγχο
-        logger.info(
-            "BETWATCH DATA SAMPLE:\n%s",
-            json.dumps(
-                events[:2],
-                indent=2,
-                ensure_ascii=False,
-                default=str
-            )[:10000]
-        )
-
+        response.raise_for_status()
+        events = _extract_events(response.json())
+        logger.info("Betwatch returned %d live events", len(events))
         return events
-
     except requests.RequestException:
-        logger.exception("BETWATCH CONNECTION ERROR")
-        return None
+        logger.exception("Betwatch request failed")
+    except (ValueError, TypeError):
+        logger.exception("Betwatch returned invalid/unrecognized JSON")
+    return None
 
-    except ValueError:
-        logger.exception("BETWATCH INVALID JSON")
+
+def get_event_country_code(event):
+    value = (event.get("country_code") or event.get("countryCode")
+             or event.get("country") or event.get("nexus_country_code"))
+    if isinstance(value, dict):
+        value = value.get("code") or value.get("country_code")
+    if not isinstance(value, str):
         return None
+    code = value.strip().upper()
+    return code if code in COUNTRIES else None
 
 
 def filter_supported_countries(events):
-
     filtered = []
-
-    for event in events:
-        country_code = (
-            event.get("country_code")
-            or event.get("countryCode")
-            or event.get("country")
-        )
-
-        if isinstance(country_code, dict):
-            country_code = (
-                country_code.get("code")
-                or country_code.get("country_code")
-            )
-
-        if not isinstance(country_code, str):
+    for event in events or []:
+        if not isinstance(event, dict):
             continue
-
-        country_code = country_code.upper()
-
-        if country_code in COUNTRIES:
-            event["nexus_country_code"] = country_code
-            event["nexus_country_name"] = COUNTRIES[country_code]
+        code = get_event_country_code(event)
+        if code:
+            event["nexus_country_code"] = code
+            event["nexus_country_name"] = COUNTRIES[code]
             filtered.append(event)
-
     return filtered
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-
     events = get_live_events()
-
-    if events is not None:
-        supported = filter_supported_countries(events)
-
-        print("TOTAL EVENTS:", len(events))
-        print("SUPPORTED COUNTRY EVENTS:", len(supported))
-
-        for event in supported:
-            print(
-                event.get("name", "Unknown match"),
-                event.get("nexus_country_name")
-            )
+    supported = filter_supported_countries(events or [])
+    print(f"Total live events: {len(events or [])}")
+    print(f"Supported-country events: {len(supported)}")
+    for event in supported:
+        print(event.get("match_id"), event.get("teams"), event.get("nexus_country_name"))

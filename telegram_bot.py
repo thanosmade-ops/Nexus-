@@ -1,54 +1,36 @@
-
-import os
 import logging
+import os
 import requests
+from dotenv import load_dotenv
 
+load_dotenv()
 logger = logging.getLogger("NEXUS.TELEGRAM")
-
-BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
 def send_alert(match, country, risk_score, risk_level, details):
-
-    if not BOT_TOKEN or not CHAT_ID:
-        logger.error("TELEGRAM CREDENTIALS MISSING")
+    token = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or os.getenv("TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        logger.error("Telegram credentials are missing")
         return False
 
+    score_text = f"{risk_score}/100" if risk_score is not None else "—"
     message = (
         "⚽ NEXUS MARKET ALERT\n\n"
         f"🌍 {country}\n"
         f"🏟️ {match}\n"
-        "🔢 Score: —\n"
+        f"🧠 Signal score: {score_text} ({risk_level})\n"
         f"{details}\n\n"
-        "NEXUS SCANNER"
+        "NEXUS SCANNER · market activity indicator, not proof of match-fixing"
     )
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        response = requests.post(
-            url,
-            json={
-                "chat_id": CHAT_ID,
-                "text": message
-            },
-            timeout=15
-        )
-
+        response = requests.post(url, json={"chat_id": chat_id, "text": message}, timeout=15)
         result = response.json()
-
         if response.status_code != 200 or not result.get("ok"):
-            logger.error(
-                "TELEGRAM ERROR: %s",
-                result.get("description", response.text)
-            )
+            logger.error("Telegram send failed: %s", result.get("description", response.text[:300]))
             return False
-
-        logger.info("MARKET ALERT SENT: %s", match)
         return True
-
-    except Exception:
-        logger.exception("TELEGRAM ALERT FAILED")
+    except (requests.RequestException, ValueError):
+        logger.exception("Telegram alert request failed")
         return False
-
