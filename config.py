@@ -10,6 +10,8 @@ COUNTRIES = {
     "GR": "Greece",
     "EC": "Ecuador",
     "MX": "Mexico",
+    "UG": "Uganda",
+    "KE": "Kenya",
 }
 
 # Scanner settings
