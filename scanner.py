@@ -1,3 +1,4 @@
+
 import logging
 import math
 import os
@@ -5,9 +6,11 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
 
-from config import (COUNTRIES, DB_FILENAME, MIN_VOLUME, REPEAT_VOLUME, MIN_ODDS,
-                    MIN_MARKET_SHARE, ODDS_DROP_WARNING, ODDS_DROP_CRITICAL,
-                    ALERT_COOLDOWN_MINUTES, ALERT_LEVELS, ENABLE_TELEGRAM_ALERTS)
+from config import (
+    COUNTRIES, DB_FILENAME, MIN_VOLUME, REPEAT_VOLUME, MIN_ODDS,
+    MIN_MARKET_SHARE, ODDS_DROP_WARNING, ODDS_DROP_CRITICAL,
+    ALERT_COOLDOWN_MINUTES, ALERT_LEVELS, ENABLE_TELEGRAM_ALERTS
+)
 from risk_engine import calculate_risk
 from telegram_bot import send_alert
 
@@ -62,7 +65,12 @@ def safe_float(value):
 
 
 def get_country(event):
-    value = event.get("nexus_country_code") or event.get("country_code") or event.get("countryCode") or event.get("country")
+    value = (
+        event.get("nexus_country_code")
+        or event.get("country_code")
+        or event.get("countryCode")
+        or event.get("country")
+    )
     if isinstance(value, dict):
         value = value.get("code") or value.get("country_code")
     if not isinstance(value, str):
@@ -100,19 +108,32 @@ def _runner_values(runners):
             "name": str(runner.get("name") or "Unknown"),
             "volume": volume,
             "odd": odd,
-            "id": str(runner.get("runner_id") or runner.get("runner_identifier") or runner.get("id") or ""),
+            "id": str(
+                runner.get("runner_id")
+                or runner.get("runner_identifier")
+                or runner.get("id")
+                or ""
+            ),
         })
     return valid
 
 
 def _is_paused(con):
-    row = con.execute("SELECT setting_value FROM scanner_settings WHERE setting_key='paused'").fetchone()
+    row = con.execute(
+        "SELECT setting_value FROM scanner_settings WHERE setting_key='paused'"
+    ).fetchone()
     return bool(row and row[0] == "1")
 
 
 def set_paused(paused):
     with closing(get_connection()) as con:
-        con.execute("INSERT INTO scanner_settings(setting_key,setting_value) VALUES('paused',?) ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value", ("1" if paused else "0",))
+        con.execute(
+            """INSERT INTO scanner_settings(setting_key,setting_value)
+               VALUES('paused',?)
+               ON CONFLICT(setting_key) DO UPDATE
+               SET setting_value=excluded.setting_value""",
+            ("1" if paused else "0",)
+        )
         con.commit()
 
 
@@ -122,30 +143,48 @@ def is_paused():
 
 
 def _recent_alert_allowed(con, key, current_volume):
-    row = con.execute("SELECT last_alert_volume,last_alert_at FROM alert_state WHERE item_key=?", (key,)).fetchone()
+    row = con.execute(
+        "SELECT last_alert_volume,last_alert_at FROM alert_state WHERE item_key=?",
+        (key,)
+    ).fetchone()
+
     if not row:
         return current_volume >= MIN_VOLUME
+
     last_volume = float(row["last_alert_volume"] or 0)
     last_at = row["last_alert_at"]
+
     if current_volume < last_volume + REPEAT_VOLUME:
         return False
+
     if last_at:
         try:
             last_dt = datetime.fromisoformat(last_at)
-            if datetime.now(timezone.utc) - last_dt < timedelta(minutes=ALERT_COOLDOWN_MINUTES):
+            if datetime.now(timezone.utc) - last_dt < timedelta(
+                minutes=ALERT_COOLDOWN_MINUTES
+            ):
                 return False
         except ValueError:
             pass
+
     return True
 
 
-def _record_signal(con, signal_type, match, country, market, selection, odd, volume, risk, details):
+def _record_signal(
+    con, signal_type, match, country, market,
+    selection, odd, volume, risk, details
+):
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    con.execute("""INSERT INTO signal_history
-        (signal_type,match,country,market,selection,odd,volume,risk_score,risk_level,details,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-        (signal_type, match, country, market, selection, odd, volume,
-         risk["risk_score"], risk["risk_level"], details, now))
+    con.execute(
+        """INSERT INTO signal_history
+           (signal_type,match,country,market,selection,odd,volume,
+            risk_score,risk_level,details,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            signal_type, match, country, market, selection, odd,
+            volume, risk["risk_score"], risk["risk_level"], details, now
+        )
+    )
     return now
 
 
@@ -165,101 +204,213 @@ def analyze_events(events):
         for event in events:
             if not isinstance(event, dict):
                 continue
+
             country = get_country(event)
             match_id = str(event.get("match_id") or event.get("id") or "")
+
             if not country or not match_id:
                 continue
+
             supported_events += 1
             match = get_team_names(event)
             markets = event.get("markets") or []
+
             if not isinstance(markets, list):
                 continue
 
             for market in markets:
                 if not isinstance(market, dict) or not _market_is_open(market):
                     continue
+
                 market_id = str(market.get("market_id") or market.get("id") or "")
                 market_name = str(market.get("name") or "Unknown market")
                 runners = _runner_values(market.get("runners") or [])
+
                 if not market_id or len(runners) < 2:
                     continue
+
                 checked_markets += 1
                 total_volume = sum(r["volume"] for r in runners)
+
                 if total_volume <= 0:
                     continue
+
                 leader = max(runners, key=lambda item: item["volume"])
                 share = leader["volume"] / total_volume
+
                 for runner in runners:
                     runner_id = runner["id"]
+
                     if not runner_id:
                         continue
+
                     key = f"{match_id}:{market_id}:{runner_id}"
+
                     previous = con.execute(
-                        "SELECT odd,volume,observed_at FROM runner_snapshots WHERE item_key=?",
+                        """SELECT odd,volume,observed_at
+                           FROM runner_snapshots WHERE item_key=?""",
                         (key,)
                     ).fetchone()
-                    previous_volume = float(previous["volume"]) if previous else runner["volume"]
-                    volume_increase = max(0.0, runner["volume"] - previous_volume)
+
+                    previous_volume = (
+                        float(previous["volume"]) if previous
+                        else runner["volume"]
+                    )
+
+                    volume_increase = max(
+                        0.0, runner["volume"] - previous_volume
+                    )
+
                     odds_drop = 0.0
+
                     if previous and float(previous["odd"]) > 0:
-                        odds_drop = max(0.0, (float(previous["odd"]) - runner["odd"]) / float(previous["odd"]) * 100)
+                        odds_drop = max(
+                            0.0,
+                            (
+                                float(previous["odd"]) - runner["odd"]
+                            ) / float(previous["odd"]) * 100
+                        )
 
                     signal_types = []
-                    # Big-money is based on the market's most heavily matched selection.
-                    if runner["id"] == leader["id"] and runner["volume"] >= MIN_VOLUME and runner["odd"] >= MIN_ODDS and share >= MIN_MARKET_SHARE:
-                        if _recent_alert_allowed(con, key, runner["volume"]):
-                            signal_types.append("BIG_MONEY")
 
-                    # Steam is checked for every selection, not just the volume leader.
-                    if odds_drop >= ODDS_DROP_WARNING and runner["volume"] >= MIN_VOLUME:
-                        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=ALERT_COOLDOWN_MINUTES)).isoformat(timespec="seconds")
-                        recent_steam = con.execute(
-                            "SELECT 1 FROM signal_history WHERE signal_type='STEAM' AND match=? AND market=? AND selection=? AND created_at>=? LIMIT 1",
-                            (match, market_name, runner["name"], cutoff)
-                        ).fetchone()
-                        if not recent_steam:
-                            signal_types.append("STEAM")
+                    # HARD ODDS FILTER: No signals below MIN_ODDS.
+                    if runner["odd"] >= MIN_ODDS:
+
+                        # BIG MONEY
+                        if (
+                            runner["id"] == leader["id"]
+                            and runner["volume"] >= MIN_VOLUME
+                            and share >= MIN_MARKET_SHARE
+                        ):
+                            if _recent_alert_allowed(
+                                con, key, runner["volume"]
+                            ):
+                                signal_types.append("BIG_MONEY")
+
+                        # STEAM
+                        if (
+                            odds_drop >= ODDS_DROP_WARNING
+                            and runner["volume"] >= MIN_VOLUME
+                        ):
+                            cutoff = (
+                                datetime.now(timezone.utc)
+                                - timedelta(minutes=ALERT_COOLDOWN_MINUTES)
+                            ).isoformat(timespec="seconds")
+
+                            recent_steam = con.execute(
+                                """SELECT 1 FROM signal_history
+                                   WHERE signal_type='STEAM'
+                                   AND match=? AND market=?
+                                   AND selection=? AND created_at>=?
+                                   LIMIT 1""",
+                                (
+                                    match, market_name,
+                                    runner["name"], cutoff
+                                )
+                            ).fetchone()
+
+                            if not recent_steam:
+                                signal_types.append("STEAM")
+
+                    # FINAL FAIL-SAFE
+                    if runner["odd"] < MIN_ODDS:
+                        signal_types.clear()
 
                     for signal_type in signal_types:
-                        risk = calculate_risk(odds_drop=odds_drop, volume_share=share if runner["id"] == leader["id"] else runner["volume"] / total_volume, volume_increase=volume_increase)
-                        if signal_type == "STEAM" and odds_drop >= ODDS_DROP_CRITICAL:
-                            risk["risk_score"] = max(risk["risk_score"], 75)
-                            risk["risk_level"] = "HIGH" if risk["risk_score"] < 90 else "CRITICAL"
+
+                        # Never record or send odds below the minimum.
+                        if runner["odd"] < MIN_ODDS:
+                            logger.warning(
+                                "Blocked signal below MIN_ODDS: %s @ %.2f",
+                                runner["name"], runner["odd"]
+                            )
+                            continue
+
+                        risk = calculate_risk(
+                            odds_drop=odds_drop,
+                            volume_share=(
+                                share if runner["id"] == leader["id"]
+                                else runner["volume"] / total_volume
+                            ),
+                            volume_increase=volume_increase
+                        )
+
+                        if (
+                            signal_type == "STEAM"
+                            and odds_drop >= ODDS_DROP_CRITICAL
+                        ):
+                            risk["risk_score"] = max(
+                                risk["risk_score"], 75
+                            )
+                            risk["risk_level"] = (
+                                "HIGH" if risk["risk_score"] < 90
+                                else "CRITICAL"
+                            )
+
                         details = (
                             f"📊 Market: {market_name}\n"
                             f"🎯 Selection: {runner['name']}\n"
                             f"📈 Odds: {runner['odd']:.2f}\n"
                             f"💰 Matched volume: {runner['volume']:,.2f}\n"
-                            f"⚖️ Market share: {runner['volume'] / total_volume * 100:.1f}%\n"
+                            f"⚖️ Market share: "
+                            f"{runner['volume'] / total_volume * 100:.1f}%\n"
                             f"📉 Odds drop since previous scan: {odds_drop:.1f}%"
                         )
-                        _record_signal(con, signal_type, match, country, market_name, runner["name"], runner["odd"], runner["volume"], risk, details)
+
+                        _record_signal(
+                            con, signal_type, match, country,
+                            market_name, runner["name"], runner["odd"],
+                            runner["volume"], risk, details
+                        )
+
                         eligible_signals += 1
+
                         if signal_type == "STEAM":
                             steam_count += 1
                         else:
                             big_money_count += 1
 
-                        should_send = ENABLE_TELEGRAM_ALERTS and risk["risk_level"] in ALERT_LEVELS
-                        if should_send and send_alert(match, country, risk["risk_score"], risk["risk_level"], details):
-                            sent_count += 1
-                        if signal_type == "BIG_MONEY":
-                            con.execute("""INSERT INTO alert_state(item_key,last_alert_volume,last_alert_at)
-                                VALUES(?,?,?) ON CONFLICT(item_key) DO UPDATE SET
-                                last_alert_volume=excluded.last_alert_volume,last_alert_at=excluded.last_alert_at""",
-                                (key, runner["volume"], now))
+                        should_send = (
+                            ENABLE_TELEGRAM_ALERTS
+                            and risk["risk_level"] in ALERT_LEVELS
+                        )
 
-                    # Persist every selection so odds drops are visible on the next poll.
-                    con.execute("""INSERT INTO runner_snapshots(item_key,odd,volume,observed_at)
-                        VALUES(?,?,?,?) ON CONFLICT(item_key) DO UPDATE SET
-                        odd=excluded.odd,volume=excluded.volume,observed_at=excluded.observed_at""",
-                        (key, runner["odd"], runner["volume"], now))
+                        if should_send and send_alert(
+                            match, country, risk["risk_score"],
+                            risk["risk_level"], details
+                        ):
+                            sent_count += 1
+
+                        if signal_type == "BIG_MONEY":
+                            con.execute(
+                                """INSERT INTO alert_state
+                                   (item_key,last_alert_volume,last_alert_at)
+                                   VALUES(?,?,?)
+                                   ON CONFLICT(item_key) DO UPDATE SET
+                                   last_alert_volume=excluded.last_alert_volume,
+                                   last_alert_at=excluded.last_alert_at""",
+                                (key, runner["volume"], now)
+                            )
+
+                    # Save snapshots even when odds are below 1.70.
+                    con.execute(
+                        """INSERT INTO runner_snapshots
+                           (item_key,odd,volume,observed_at)
+                           VALUES(?,?,?,?)
+                           ON CONFLICT(item_key) DO UPDATE SET
+                           odd=excluded.odd,
+                           volume=excluded.volume,
+                           observed_at=excluded.observed_at""",
+                        (key, runner["odd"], runner["volume"], now)
+                    )
 
         con.commit()
+
     except Exception:
         con.rollback()
         logger.exception("NEXUS scanner analysis failed")
         raise
+
     finally:
         con.close()
 
@@ -271,38 +422,86 @@ def analyze_events(events):
         f"📉 Steam signals: {steam_count}",
         f"🎯 Total signals: {eligible_signals}",
         f"🚨 Telegram alerts sent: {sent_count}",
-        "", "Οι ενδείξεις δείχνουν ασυνήθιστη δραστηριότητα αγοράς, όχι απόδειξη χειραγώγησης."
+        "",
+        "Οι ενδείξεις δείχνουν ασυνήθιστη δραστηριότητα αγοράς, όχι απόδειξη χειραγώγησης."
     ])
 
 
 def get_history(signal_type=None, limit=8):
     with closing(get_connection()) as con:
         if signal_type:
-            rows = con.execute("SELECT * FROM signal_history WHERE signal_type=? ORDER BY id DESC LIMIT ?", (signal_type, limit)).fetchall()
+            rows = con.execute(
+                """SELECT * FROM signal_history
+                   WHERE signal_type=? ORDER BY id DESC LIMIT ?""",
+                (signal_type, limit)
+            ).fetchall()
         else:
-            rows = con.execute("SELECT * FROM signal_history ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            rows = con.execute(
+                "SELECT * FROM signal_history ORDER BY id DESC LIMIT ?",
+                (limit,)
+            ).fetchall()
+
     if not rows:
         return "Δεν υπάρχουν ακόμη σήματα στο ιστορικό."
+
     lines = []
+
     for row in rows:
-        lines.append(f"{row['created_at'][:16].replace('T',' ')} UTC · {row['signal_type']} · {row['country']}\n{row['match']}\n{row['selection']} @ {row['odd'] or 0:.2f} · Score {row['risk_score']}/100 ({row['risk_level']})")
+        lines.append(
+            f"{row['created_at'][:16].replace('T',' ')} UTC · "
+            f"{row['signal_type']} · {row['country']}\n"
+            f"{row['match']}\n{row['selection']} @ "
+            f"{row['odd'] or 0:.2f} · Score "
+            f"{row['risk_score']}/100 ({row['risk_level']})"
+        )
+
     return "\n\n".join(lines)
 
 
 def get_stats():
     with closing(get_connection()) as con:
-        total = con.execute("SELECT COUNT(*) FROM signal_history").fetchone()[0]
-        today = con.execute("SELECT COUNT(*) FROM signal_history WHERE created_at >= ?", (datetime.now(timezone.utc).date().isoformat(),)).fetchone()[0]
-        big = con.execute("SELECT COUNT(*) FROM signal_history WHERE signal_type='BIG_MONEY'").fetchone()[0]
-        steam = con.execute("SELECT COUNT(*) FROM signal_history WHERE signal_type='STEAM'").fetchone()[0]
-    return f"📊 NEXUS STATISTICS\n\nSignals total: {total}\nSignals today: {today}\nBig money: {big}\nSteam moves: {steam}\nScanner: {'PAUSED' if is_paused() else 'RUNNING'}"
+        total = con.execute(
+            "SELECT COUNT(*) FROM signal_history"
+        ).fetchone()[0]
+
+        today = con.execute(
+            """SELECT COUNT(*) FROM signal_history
+               WHERE created_at >= ?""",
+            (datetime.now(timezone.utc).date().isoformat(),)
+        ).fetchone()[0]
+
+        big = con.execute(
+            """SELECT COUNT(*) FROM signal_history
+               WHERE signal_type='BIG_MONEY'"""
+        ).fetchone()[0]
+
+        steam = con.execute(
+            """SELECT COUNT(*) FROM signal_history
+               WHERE signal_type='STEAM'"""
+        ).fetchone()[0]
+
+    return (
+        f"📊 NEXUS STATISTICS\n\nSignals total: {total}\n"
+        f"Signals today: {today}\nBig money: {big}\n"
+        f"Steam moves: {steam}\n"
+        f"Scanner: {'PAUSED' if is_paused() else 'RUNNING'}"
+    )
 
 
 def get_top_signals(limit=5):
     with closing(get_connection()) as con:
-        rows = con.execute("SELECT * FROM signal_history ORDER BY risk_score DESC,id DESC LIMIT ?", (limit,)).fetchall()
+        rows = con.execute(
+            """SELECT * FROM signal_history
+               ORDER BY risk_score DESC,id DESC LIMIT ?""",
+            (limit,)
+        ).fetchall()
+
     if not rows:
         return "Δεν υπάρχουν ακόμη καταγεγραμμένα signals."
+
     return "🏆 NEXUS TOP SIGNALS\n\n" + "\n\n".join(
-        f"{r['risk_score']}/100 · {r['risk_level']} · {r['country']}\n{r['match']}\n{r['selection']} @ {r['odd'] or 0:.2f}"
-        for r in rows)
+        f"{r['risk_score']}/100 · {r['risk_level']} · {r['country']}\n"
+        f"{r['match']}\n{r['selection']} @ {r['odd'] or 0:.2f}"
+        for r in rows
+    )
+
