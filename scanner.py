@@ -2,6 +2,7 @@
 import logging
 import math
 import os
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone, timedelta
@@ -12,14 +13,15 @@ from config import (
     ALERT_COOLDOWN_MINUTES, ALERT_LEVELS, ENABLE_TELEGRAM_ALERTS
 )
 from risk_engine import calculate_risk
-from telegram_bot import send_alert
+from telegram_bot import send_alert, edit_alert_result
+from betwatch import get_event_details, is_event_finished
 
 logger = logging.getLogger("NEXUS.SCANNER")
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), DB_FILENAME)
 
 
 # ============================================================
-# DATABASE CONNECTION + AUTOMATIC MIGRATION
+# DATABASE
 # ============================================================
 
 def get_connection():
@@ -62,32 +64,35 @@ def get_connection():
         );
     """)
 
-    # Migrate old alert_state databases without deleting data.
+    migrations = {
+        "match_id": "TEXT",
+        "market_id": "TEXT",
+        "runner_id": "TEXT",
+        "telegram_chat_id": "TEXT",
+        "telegram_message_id": "INTEGER",
+        "telegram_text": "TEXT",
+        "settlement_status": "TEXT NOT NULL DEFAULT 'PENDING'",
+    }
+
     columns = {
         row["name"]
         for row in con.execute(
-            "PRAGMA table_info(alert_state)"
+            "PRAGMA table_info(signal_history)"
         ).fetchall()
     }
 
-    if "last_alert_volume" not in columns:
-        con.execute("""
-            ALTER TABLE alert_state
-            ADD COLUMN last_alert_volume REAL NOT NULL DEFAULT 0
-        """)
-
-    if "last_alert_at" not in columns:
-        con.execute("""
-            ALTER TABLE alert_state
-            ADD COLUMN last_alert_at TEXT
-        """)
+    for name, definition in migrations.items():
+        if name not in columns:
+            con.execute(
+                f"ALTER TABLE signal_history ADD COLUMN {name} {definition}"
+            )
 
     con.commit()
     return con
 
 
 # ============================================================
-# GENERAL HELPERS
+# HELPERS
 # ============================================================
 
 def safe_float(value):
@@ -121,16 +126,12 @@ def get_team_names(event):
 
     if isinstance(teams, dict):
         home = (
-            teams.get("v1")
-            or teams.get("home")
-            or teams.get("home_team")
-            or "Unknown"
+            teams.get("v1") or teams.get("home")
+            or teams.get("home_team") or "Unknown"
         )
         away = (
-            teams.get("v2")
-            or teams.get("away")
-            or teams.get("away_team")
-            or "Unknown"
+            teams.get("v2") or teams.get("away")
+            or teams.get("away_team") or "Unknown"
         )
         return f"{home} vs {away}"
 
@@ -138,9 +139,7 @@ def get_team_names(event):
         return f"{teams[0]} vs {teams[1]}"
 
     return str(
-        event.get("name")
-        or event.get("match_name")
-        or "Unknown match"
+        event.get("name") or event.get("match_name") or "Unknown match"
     )
 
 
@@ -167,38 +166,60 @@ def get_event_league(event):
 
 
 def get_event_score(event):
-    for key in ("score", "scores", "current_score"):
-        value = event.get(key)
+    if not isinstance(event, dict):
+        return "N/A"
 
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-
+    def parse(value):
         if isinstance(value, dict):
-            home = (
-                value.get("home")
-                or value.get("home_score")
-                or value.get("v1")
+            home = next(
+                (value[k] for k in (
+                    "home", "home_score", "homeScore", "v1"
+                ) if value.get(k) is not None),
+                None
             )
-            away = (
-                value.get("away")
-                or value.get("away_score")
-                or value.get("v2")
+            away = next(
+                (value[k] for k in (
+                    "away", "away_score", "awayScore", "v2"
+                ) if value.get(k) is not None),
+                None
             )
 
             if home is not None and away is not None:
                 return f"{home}-{away}"
 
-            if isinstance(value.get("current"), str):
-                return value["current"]
+            for key in ("current", "score", "display", "value"):
+                if value.get(key) is not None:
+                    result = parse(value[key])
+                    if result != "N/A":
+                        return result
 
-        if isinstance(value, list) and len(value) >= 2:
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
             return f"{value[0]}-{value[1]}"
 
-    home = event.get("home_score")
-    away = event.get("away_score")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
 
-    if home is not None and away is not None:
-        return f"{home}-{away}"
+        return "N/A"
+
+    for key in (
+        "score", "scores", "current_score", "currentScore",
+        "live_score", "liveScore", "result"
+    ):
+        result = parse(event.get(key))
+        if result != "N/A":
+            return result
+
+    for home_key, away_key in (
+        ("home_score", "away_score"),
+        ("homeScore", "awayScore"),
+        ("score_home", "score_away"),
+        ("home_goals", "away_goals")
+    ):
+        home = event.get(home_key)
+        away = event.get(away_key)
+
+        if home is not None and away is not None:
+            return f"{home}-{away}"
 
     return "N/A"
 
@@ -232,14 +253,14 @@ def _runner_values(runners):
                 or runner.get("runner_identifier")
                 or runner.get("id")
                 or ""
-            ),
+            )
         })
 
     return valid
 
 
 # ============================================================
-# SCANNER SETTINGS
+# SETTINGS AND PAUSE
 # ============================================================
 
 def _is_paused(con):
@@ -247,7 +268,6 @@ def _is_paused(con):
         "SELECT setting_value FROM scanner_settings "
         "WHERE setting_key='paused'"
     ).fetchone()
-
     return bool(row and row[0] == "1")
 
 
@@ -291,7 +311,6 @@ def _recent_alert_allowed(con, key, current_volume):
     if last_at:
         try:
             last_dt = datetime.fromisoformat(last_at)
-
             if datetime.now(timezone.utc) - last_dt < timedelta(
                 minutes=ALERT_COOLDOWN_MINUTES
             ):
@@ -308,22 +327,173 @@ def _recent_alert_allowed(con, key, current_volume):
 
 def _record_signal(
     con, signal_type, match, country, market,
-    selection, odd, volume, risk, details
+    selection, odd, volume, risk, details,
+    match_id=None, market_id=None, runner_id=None
 ):
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    con.execute(
+    cursor = con.execute(
         """INSERT INTO signal_history
            (signal_type,match,country,market,selection,odd,volume,
-            risk_score,risk_level,details,created_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            risk_score,risk_level,details,created_at,
+            match_id,market_id,runner_id,settlement_status)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             signal_type, match, country, market, selection, odd,
-            volume, risk["risk_score"], risk["risk_level"], details, now
+            volume, risk["risk_score"], risk["risk_level"], details, now,
+            match_id, market_id, runner_id, "PENDING"
         )
     )
+    return cursor.lastrowid
 
-    return now
+
+# ============================================================
+# SETTLEMENT
+# ============================================================
+
+def _score_pair(score):
+    match = re.search(r"(\d+)\s*[-:]\s*(\d+)", str(score or ""))
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def evaluate_selection(market, selection, match, score):
+    """Return WON/LOST for supported full-time markets, otherwise None."""
+    pair = _score_pair(score)
+    if not pair:
+        return None
+
+    home_goals, away_goals = pair
+    total_goals = home_goals + away_goals
+
+    market_text = str(market or "").lower()
+    selection_text = str(selection or "").strip().lower()
+
+    # Full-time total goals: Over / Under.
+    total_match = re.search(
+        r"\b(over|under)\s+(\d+(?:\.\d+)?)\b",
+        selection_text
+    )
+
+    if total_match and (
+        "goal" in market_text
+        or "total" in market_text
+        or "over" in market_text
+        or "under" in market_text
+    ):
+        side = total_match.group(1)
+        line = float(total_match.group(2))
+
+        if total_goals == line:
+            return "VOID"
+
+        won = (
+            total_goals > line
+            if side == "over"
+            else total_goals < line
+        )
+        return "WON" if won else "LOST"
+
+    # Full-time 1X2 / match winner.
+    if any(term in market_text for term in (
+        "1x2", "match odds", "match winner", "winner"
+    )):
+        if home_goals > away_goals:
+            outcome = "home"
+        elif away_goals > home_goals:
+            outcome = "away"
+        else:
+            outcome = "draw"
+
+        teams = re.split(r"\s+vs\.?\s+", str(match), maxsplit=1, flags=re.I)
+        home_name = teams[0].strip().lower() if len(teams) == 2 else ""
+        away_name = teams[1].strip().lower() if len(teams) == 2 else ""
+
+        if selection_text in ("1", "home") or (
+            home_name and selection_text == home_name
+        ):
+            return "WON" if outcome == "home" else "LOST"
+
+        if selection_text in ("2", "away") or (
+            away_name and selection_text == away_name
+        ):
+            return "WON" if outcome == "away" else "LOST"
+
+        if selection_text in ("x", "draw", "tie"):
+            return "WON" if outcome == "draw" else "LOST"
+
+    # Unsupported markets remain pending; never guess.
+    return None
+
+
+def settle_pending_alerts(max_matches=3):
+    """
+    Check up to max_matches distinct pending events per cycle.
+    Only settle when Betwatch explicitly reports a finished event.
+    """
+    settled = 0
+
+    with closing(get_connection()) as con:
+        rows = con.execute(
+            """SELECT * FROM signal_history
+               WHERE settlement_status='PENDING'
+                 AND telegram_message_id IS NOT NULL
+                 AND match_id IS NOT NULL
+               ORDER BY id ASC"""
+        ).fetchall()
+
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(str(row["match_id"]), []).append(dict(row))
+
+    for match_id, match_rows in list(grouped.items())[:max_matches]:
+        event = get_event_details(match_id)
+
+        if not event or not is_event_finished(event):
+            continue
+
+        score = get_event_score(event)
+        if score == "N/A":
+            continue
+
+        for row in match_rows:
+            status = evaluate_selection(
+                row["market"],
+                row["selection"],
+                row["match"],
+                score
+            )
+
+            if status is None:
+                continue
+
+            edited = edit_alert_result(
+                row["telegram_chat_id"],
+                row["telegram_message_id"],
+                row["telegram_text"],
+                status
+            )
+
+            if not edited:
+                continue
+
+            with closing(get_connection()) as con:
+                con.execute(
+                    """UPDATE signal_history
+                       SET settlement_status=?
+                       WHERE id=? AND settlement_status='PENDING'""",
+                    (status, row["id"])
+                )
+                con.commit()
+
+            settled += 1
+            logger.info(
+                "Settled signal %s as %s (%s)",
+                row["id"], status, score
+            )
+
+    return settled
 
 
 # ============================================================
@@ -371,7 +541,6 @@ def analyze_events(events):
             score = get_event_score(event)
 
             markets = event.get("markets") or []
-
             if not isinstance(markets, list):
                 continue
 
@@ -385,35 +554,23 @@ def analyze_events(events):
                 market_id = str(
                     market.get("market_id") or market.get("id") or ""
                 )
+                market_name = str(market.get("name") or "Unknown market")
 
-                market_name = str(
-                    market.get("name") or "Unknown market"
-                )
-
-                runners = _runner_values(
-                    market.get("runners") or []
-                )
-
+                runners = _runner_values(market.get("runners") or [])
                 if not market_id or len(runners) < 2:
                     continue
 
                 checked_markets += 1
-
                 total_volume = sum(r["volume"] for r in runners)
 
                 if total_volume <= 0:
                     continue
 
-                leader = max(
-                    runners,
-                    key=lambda item: item["volume"]
-                )
-
+                leader = max(runners, key=lambda item: item["volume"])
                 share = leader["volume"] / total_volume
 
                 for runner in runners:
                     runner_id = runner["id"]
-
                     if not runner_id:
                         continue
 
@@ -421,8 +578,7 @@ def analyze_events(events):
 
                     previous = con.execute(
                         """SELECT odd,volume,observed_at
-                           FROM runner_snapshots
-                           WHERE item_key=?""",
+                           FROM runner_snapshots WHERE item_key=?""",
                         (key,)
                     ).fetchone()
 
@@ -432,12 +588,10 @@ def analyze_events(events):
                     )
 
                     volume_increase = max(
-                        0.0,
-                        runner["volume"] - previous_volume
+                        0.0, runner["volume"] - previous_volume
                     )
 
                     odds_drop = 0.0
-
                     if previous and float(previous["odd"]) > 0:
                         odds_drop = max(
                             0.0,
@@ -448,68 +602,46 @@ def analyze_events(events):
 
                     signal_types = []
 
-                    # HARD FILTER: minimum odds is MIN_ODDS.
                     if runner["odd"] >= MIN_ODDS:
-
-                        # BIG MONEY
                         if (
                             runner["id"] == leader["id"]
                             and runner["volume"] >= MIN_VOLUME
                             and share >= MIN_MARKET_SHARE
-                        ):
-                            if _recent_alert_allowed(
+                            and _recent_alert_allowed(
                                 con, key, runner["volume"]
-                            ):
-                                signal_types.append("BIG_MONEY")
+                            )
+                        ):
+                            signal_types.append("BIG_MONEY")
 
-                        # STEAM
                         if (
                             odds_drop >= ODDS_DROP_WARNING
                             and runner["volume"] >= MIN_VOLUME
                         ):
                             cutoff = (
                                 datetime.now(timezone.utc)
-                                - timedelta(
-                                    minutes=ALERT_COOLDOWN_MINUTES
-                                )
+                                - timedelta(minutes=ALERT_COOLDOWN_MINUTES)
                             ).isoformat(timespec="seconds")
 
                             recent_steam = con.execute(
                                 """SELECT 1 FROM signal_history
                                    WHERE signal_type='STEAM'
-                                   AND match=? AND market=?
-                                   AND selection=? AND created_at>=?
+                                     AND match=? AND market=?
+                                     AND selection=? AND created_at>=?
                                    LIMIT 1""",
                                 (
-                                    match,
-                                    market_name,
-                                    runner["name"],
-                                    cutoff
+                                    match, market_name,
+                                    runner["name"], cutoff
                                 )
                             ).fetchone()
 
                             if not recent_steam:
                                 signal_types.append("STEAM")
 
-                    # FINAL FAIL-SAFE
-                    if runner["odd"] < MIN_ODDS:
-                        signal_types.clear()
-
                     for signal_type in signal_types:
-
-                        if runner["odd"] < MIN_ODDS:
-                            logger.warning(
-                                "Blocked signal below MIN_ODDS: %s @ %.2f",
-                                runner["name"],
-                                runner["odd"]
-                            )
-                            continue
-
                         risk = calculate_risk(
                             odds_drop=odds_drop,
                             volume_share=(
-                                share
-                                if runner["id"] == leader["id"]
+                                share if runner["id"] == leader["id"]
                                 else runner["volume"] / total_volume
                             ),
                             volume_increase=volume_increase
@@ -522,18 +654,28 @@ def analyze_events(events):
                             risk["risk_score"] = max(
                                 risk["risk_score"], 75
                             )
-
                             risk["risk_level"] = (
-                                "HIGH"
-                                if risk["risk_score"] < 90
+                                "HIGH" if risk["risk_score"] < 90
                                 else "CRITICAL"
                             )
 
-                        # Telegram message fields
-                        # Market shows the selection, e.g. Over 7.25.
+                        # Fetch a single-event detail only when an alert
+                        # needs a score and the live list did not include it.
+                        alert_score = score
+
+                        should_send = (
+                            ENABLE_TELEGRAM_ALERTS
+                            and risk["risk_level"] in ALERT_LEVELS
+                        )
+
+                        if should_send and alert_score == "N/A":
+                            detail_event = get_event_details(match_id)
+                            if detail_event:
+                                alert_score = get_event_score(detail_event)
+
                         details = (
                             f"League: {league}\n"
-                            f"Score: {score}\n"
+                            f"Score: {alert_score}\n"
                             f"Market: {runner['name']}\n"
                             f"Market type: {market_name}\n"
                             f"Odds: {runner['odd']:.2f}\n"
@@ -543,7 +685,7 @@ def analyze_events(events):
                             f"Odds drop: {odds_drop:.1f}%"
                         )
 
-                        _record_signal(
+                        signal_id = _record_signal(
                             con,
                             signal_type,
                             match,
@@ -553,7 +695,10 @@ def analyze_events(events):
                             runner["odd"],
                             runner["volume"],
                             risk,
-                            details
+                            details,
+                            match_id=match_id,
+                            market_id=market_id,
+                            runner_id=runner_id
                         )
 
                         eligible_signals += 1
@@ -563,19 +708,30 @@ def analyze_events(events):
                         else:
                             big_money_count += 1
 
-                        should_send = (
-                            ENABLE_TELEGRAM_ALERTS
-                            and risk["risk_level"] in ALERT_LEVELS
-                        )
+                        if should_send:
+                            result = send_alert(
+                                match,
+                                country,
+                                risk["risk_score"],
+                                risk["risk_level"],
+                                details
+                            )
 
-                        if should_send and send_alert(
-                            match,
-                            country,
-                            risk["risk_score"],
-                            risk["risk_level"],
-                            details
-                        ):
-                            sent_count += 1
+                            if result:
+                                con.execute(
+                                    """UPDATE signal_history
+                                       SET telegram_chat_id=?,
+                                           telegram_message_id=?,
+                                           telegram_text=?
+                                       WHERE id=?""",
+                                    (
+                                        result["chat_id"],
+                                        result["message_id"],
+                                        result["text"],
+                                        signal_id
+                                    )
+                                )
+                                sent_count += 1
 
                         if signal_type == "BIG_MONEY":
                             con.execute(
@@ -588,7 +744,6 @@ def analyze_events(events):
                                 (key, runner["volume"], now)
                             )
 
-                    # Save snapshots, including odds below MIN_ODDS.
                     con.execute(
                         """INSERT INTO runner_snapshots
                            (item_key,odd,volume,observed_at)
@@ -648,18 +803,15 @@ def get_history(signal_type=None, limit=8):
     if not rows:
         return "Δεν υπάρχουν ακόμη σήματα στο ιστορικό."
 
-    lines = []
-
-    for row in rows:
-        lines.append(
-            f"{row['created_at'][:16].replace('T',' ')} UTC · "
-            f"{row['signal_type']} · {row['country']}\n"
-            f"{row['match']}\n"
-            f"{row['selection']} @ {row['odd'] or 0:.2f} · "
-            f"Score {row['risk_score']}/100 ({row['risk_level']})"
-        )
-
-    return "\n\n".join(lines)
+    return "\n\n".join(
+        f"{row['created_at'][:16].replace('T',' ')} UTC · "
+        f"{row['signal_type']} · {row['country']}\n"
+        f"{row['match']}\n"
+        f"{row['selection']} @ {row['odd'] or 0:.2f} · "
+        f"Score {row['risk_score']}/100 ({row['risk_level']}) · "
+        f"{row['settlement_status']}"
+        for row in rows
+    )
 
 
 # ============================================================
@@ -679,13 +831,19 @@ def get_stats():
         ).fetchone()[0]
 
         big = con.execute(
-            """SELECT COUNT(*) FROM signal_history
-               WHERE signal_type='BIG_MONEY'"""
+            "SELECT COUNT(*) FROM signal_history WHERE signal_type='BIG_MONEY'"
         ).fetchone()[0]
 
         steam = con.execute(
-            """SELECT COUNT(*) FROM signal_history
-               WHERE signal_type='STEAM'"""
+            "SELECT COUNT(*) FROM signal_history WHERE signal_type='STEAM'"
+        ).fetchone()[0]
+
+        won = con.execute(
+            "SELECT COUNT(*) FROM signal_history WHERE settlement_status='WON'"
+        ).fetchone()[0]
+
+        lost = con.execute(
+            "SELECT COUNT(*) FROM signal_history WHERE settlement_status='LOST'"
         ).fetchone()[0]
 
     return (
@@ -694,6 +852,8 @@ def get_stats():
         f"Signals today: {today}\n"
         f"Big money: {big}\n"
         f"Steam moves: {steam}\n"
+        f"🟢 WON: {won}\n"
+        f"🔴 LOST: {lost}\n"
         f"Scanner: {'PAUSED' if is_paused() else 'RUNNING'}"
     )
 
@@ -716,6 +876,7 @@ def get_top_signals(limit=5):
     return "🏆 NEXUS TOP SIGNALS\n\n" + "\n\n".join(
         f"{r['risk_score']}/100 · {r['risk_level']} · {r['country']}\n"
         f"{r['match']}\n"
-        f"{r['selection']} @ {r['odd'] or 0:.2f}"
+        f"{r['selection']} @ {r['odd'] or 0:.2f} · "
+        f"{r['settlement_status']}"
         for r in rows
     )
