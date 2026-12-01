@@ -4,6 +4,13 @@ name: NEXUS SCANNER
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: nexus-scanner
+  cancel-in-progress: false
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
@@ -11,6 +18,8 @@ jobs:
     steps:
       - name: Get code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -18,12 +27,48 @@ jobs:
           python-version: "3.12"
 
       - name: Install requirements
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
 
-      - name: Start NEXUS
+      - name: Start NEXUS and update website
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BETWATCH_API_KEY: ${{ secrets.BETWATCH_API_KEY }}
           BETWATCH_BASE_URL: ${{ secrets.BETWATCH_BASE_URL }}
-        run: python main.py
+        run: |
+          set +e
+
+          python main.py &
+          BOT_PID=$!
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          while kill -0 "$BOT_PID" 2>/dev/null; do
+            echo "Updating NEXUS website statistics..."
+
+            python update_stats.py
+
+            git add data/stats.json
+
+            if ! git diff --cached --quiet; then
+              git commit -m "Update NEXUS statistics"
+              git push origin HEAD:main
+            fi
+
+            sleep 60
+          done
+
+          wait "$BOT_PID"
+          BOT_EXIT=$?
+
+          python update_stats.py
+          git add data/stats.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Final NEXUS statistics update"
+            git push origin HEAD:main
+          fi
+
+          exit "$BOT_EXIT"
