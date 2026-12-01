@@ -16,20 +16,20 @@ COUNTRIES = {
 SCAN_INTERVAL = 60
 REQUEST_TIMEOUT = 25
 
-# Matched volume thresholds
 MIN_VOLUME = 800.0
 REPEAT_VOLUME = 1000.0
 MIN_ODDS = 1.70
 MIN_MARKET_SHARE = 0.80
 
-# Odds movement
 ODDS_DROP_WARNING = 8.0
 ODDS_DROP_CRITICAL = 15.0
 
-# Alert limits
 ALERT_COOLDOWN_MINUTES = 15
 ALERT_LEVELS = ("HIGH", "CRITICAL")
 ENABLE_TELEGRAM_ALERTS = True
+
+# Settlement checks run separately from the live scanner.
+SETTLEMENT_INTERVAL = 60
 
 LOG_LEVEL = "INFO"
 DB_FILENAME = "nexus_data.db"
