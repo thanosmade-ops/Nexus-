@@ -1,0 +1,88 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEXUS SCANNER</title>
+<meta name="theme-color" content="#070b14">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#070b14;color:#edf3ff;font-family:Inter,Arial,sans-serif}
+header{padding:25px 6%;border-bottom:1px solid #1b2940;display:flex;justify-content:space-between;align-items:center}
+.logo{font-size:23px;font-weight:900;letter-spacing:2px}
+.logo span{color:#2587ff}
+.status{color:#35d49a;font-size:12px}
+main{max-width:1250px;margin:auto;padding:35px 20px}
+h1{font-size:27px;margin-bottom:5px}
+.sub{color:#8292aa;font-size:13px;margin-bottom:28px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:15px}
+.card{background:#101a2b;border:1px solid #1d2b42;border-radius:13px;padding:22px}
+.card small{color:#91a2bd;font-size:11px;letter-spacing:1px}
+.value{font-size:32px;font-weight:800;margin-top:12px}
+.green{color:#35d49a}.red{color:#ff5268}.blue{color:#48a0ff}
+.section{margin-top:35px}
+.section h2{font-size:17px;margin-bottom:16px}
+.table-wrap{overflow-x:auto;background:#101a2b;border:1px solid #1d2b42;border-radius:13px}
+table{width:100%;border-collapse:collapse;min-width:650px}
+th,td{text-align:left;padding:16px;border-bottom:1px solid #1d2b42;font-size:13px}
+th{color:#8292aa;font-size:10px;letter-spacing:1px}
+.pending{color:#f5c45b}.won{color:#35d49a}.lost{color:#ff5268}
+footer{text-align:center;color:#60718b;padding:35px;font-size:11px}
+@media(max-width:750px){.grid{grid-template-columns:repeat(2,1fr)}header{padding:20px}.value{font-size:26px}}
+</style>
+</head>
+<body>
+<header>
+ <div class="logo">NEXUS <span>SCANNER</span></div>
+ <div class="status">● SYSTEM ONLINE</div>
+</header>
+<main>
+ <h1>Performance Dashboard</h1>
+ <div class="sub">REAL-TIME SCANNER STATISTICS · <span id="updated">Loading...</span></div>
+ <div class="grid">
+  <div class="card"><small>WIN RATE</small><div class="value green" id="rate">--%</div></div>
+  <div class="card"><small>TOTAL ALERTS</small><div class="value blue" id="total">--</div></div>
+  <div class="card"><small>WON</small><div class="value green" id="won">--</div></div>
+  <div class="card"><small>LOST</small><div class="value red" id="lost">--</div></div>
+ </div>
+ <section class="section">
+  <h2>RECENT SIGNALS</h2>
+  <div class="table-wrap">
+   <table>
+    <thead><tr><th>DATE</th><th>MATCH</th><th>MARKET</th><th>SELECTION</th><th>ODDS</th><th>RESULT</th></tr></thead>
+    <tbody id="signals"><tr><td colspan="6">Waiting for scanner data...</td></tr></tbody>
+   </table>
+  </div>
+ </section>
+</main>
+<footer>NEXUS SCANNER · FOOTBALL DATA TERMINAL</footer>
+<script>
+async function loadStats(){
+ try{
+  const response=await fetch('./data/stats.json?t='+Date.now(),{cache:'no-store'});
+  if(!response.ok)throw new Error('Data unavailable');
+  const data=await response.json();
+  const won=Number(data.won||0),lost=Number(data.lost||0);
+  const settled=won+lost;
+  document.getElementById('rate').textContent=(settled?((won/settled)*100).toFixed(1):'0.0')+'%';
+  document.getElementById('total').textContent=data.total_alerts??(settled+Number(data.pending||0));
+  document.getElementById('won').textContent=won;
+  document.getElementById('lost').textContent=lost;
+  document.getElementById('updated').textContent='Updated: '+(data.updated_at||'--');
+  const rows=Array.isArray(data.signals)?data.signals:[];
+  document.getElementById('signals').innerHTML=rows.slice(0,50).map(s=>{
+   const result=String(s.result||'PENDING').toUpperCase();
+   const cls=result==='WON'?'won':result==='LOST'?'lost':'pending';
+   const safe=v=>String(v??'--').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+   return `<tr><td>${safe(s.date)}</td><td>${safe(s.match)}</td><td>${safe(s.market)}</td><td>${safe(s.selection)}</td><td>${safe(s.odds)}</td><td class="${cls}">${safe(result)}</td></tr>`;
+  }).join('')||'<tr><td colspan="6">No signals yet</td></tr>';
+ }catch(e){
+  document.getElementById('updated').textContent='Waiting for data connection';
+ }
+}
+loadStats();
+setInterval(loadStats,30000);
+</script>
+</body>
+</html>
