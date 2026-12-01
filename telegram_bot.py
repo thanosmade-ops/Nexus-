@@ -65,13 +65,12 @@ def send_alert(match, country, risk_score, risk_level, details):
             )
             return None
 
-        message_id = result["result"]["message_id"]
-
-        logger.info("Telegram alert sent. Message ID: %s", message_id)
+        sent = result["result"]
 
         return {
-            "chat_id": str(chat_id),
-            "message_id": int(message_id)
+            "chat_id": str(sent["chat"]["id"]),
+            "message_id": int(sent["message_id"]),
+            "text": message
         }
 
     except (requests.RequestException, ValueError, KeyError):
@@ -79,31 +78,28 @@ def send_alert(match, country, risk_score, risk_level, details):
         return None
 
 
-def edit_alert_result(chat_id, message_id, status):
+def edit_alert_result(chat_id, message_id, original_text, status):
     token, configured_chat_id = _credentials()
 
     if not token:
         logger.error("Telegram bot token is missing")
         return False
 
-    if not chat_id:
-        chat_id = configured_chat_id
+    chat_id = chat_id or configured_chat_id
 
-    if not chat_id or not message_id:
-        logger.error("Missing Telegram chat_id or message_id")
-        return False
+    labels = {
+        "WON": "\n\n🟢 ✅ WON",
+        "LOST": "\n\n🔴 ❌ LOST",
+        "VOID": "\n\n⚪ VOID"
+    }
 
     status = str(status).upper()
 
-    if status == "WON":
-        result_text = "\n\n🟢 ✅ WON"
-    elif status == "LOST":
-        result_text = "\n\n🔴 ❌ LOST"
-    elif status == "VOID":
-        result_text = "\n\n⚪ VOID"
-    else:
-        logger.error("Unsupported settlement status: %s", status)
+    if status not in labels or not chat_id or not message_id:
+        logger.error("Invalid Telegram settlement arguments")
         return False
+
+    text = str(original_text or "") + labels[status]
 
     url = f"https://api.telegram.org/bot{token}/editMessageText"
 
@@ -113,8 +109,7 @@ def edit_alert_result(chat_id, message_id, status):
             json={
                 "chat_id": chat_id,
                 "message_id": int(message_id),
-                "text": result_text,
-                "parse_mode": "HTML"
+                "text": text
             },
             timeout=15
         )
@@ -130,11 +125,7 @@ def edit_alert_result(chat_id, message_id, status):
             logger.error("Telegram edit failed: %s", description)
             return False
 
-        logger.info(
-            "Telegram alert %s edited: %s",
-            message_id,
-            status
-        )
+        logger.info("Alert %s settled as %s", message_id, status)
         return True
 
     except (requests.RequestException, ValueError):
