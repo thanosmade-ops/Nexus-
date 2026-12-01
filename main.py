@@ -12,12 +12,12 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 from betwatch import get_live_events, filter_supported_countries
 from config import (
-    COUNTRIES, SCAN_INTERVAL, LOG_LEVEL, MIN_VOLUME, MIN_ODDS,
-    MIN_MARKET_SHARE, ODDS_DROP_WARNING
+    COUNTRIES, SCAN_INTERVAL, SETTLEMENT_INTERVAL, LOG_LEVEL,
+    MIN_VOLUME, MIN_ODDS, MIN_MARKET_SHARE, ODDS_DROP_WARNING
 )
 from scanner import (
     analyze_events, get_history, get_stats, get_top_signals,
-    is_paused, set_paused, get_connection
+    is_paused, set_paused, get_connection, settle_pending_alerts
 )
 
 logging.basicConfig(
@@ -36,6 +36,7 @@ TOKEN = (
 )
 
 scan_lock = asyncio.Lock()
+
 last_scan_status = {
     "ok": False,
     "message": "Δεν έχει εκτελεστεί ακόμη scan."
@@ -76,7 +77,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         update,
         "🚀 NEXUS SCANNER\n\n"
         "Market Intelligence System\n"
-        "8 χώρες · Automatic scanning · Odds movement\n\n"
+        "9 χώρες · Automatic scanning · Odds movement\n\n"
         "Χρησιμοποίησε /help για όλες τις εντολές."
     )
 
@@ -116,6 +117,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Betwatch key: {'🟢 Set' if os.getenv('BETWATCH_API_KEY') else '🔴 Missing'}\n"
         f"Last scan: {last_scan_status['message']}\n"
         f"Auto scan: every {SCAN_INTERVAL}s\n"
+        f"Settlement check: every {SETTLEMENT_INTERVAL}s\n"
         f"Scanner: {'⏸️ PAUSED' if is_paused() else '🟢 RUNNING'}\n"
         f"Countries: {', '.join(COUNTRIES.keys())}"
     )
@@ -138,21 +140,15 @@ async def scan(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def countries(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    lines = [
-        f"🌍 NEXUS COUNTRIES ({len(COUNTRIES)})",
-        ""
-    ]
-
+    lines = [f"🌍 NEXUS COUNTRIES ({len(COUNTRIES)})", ""]
     lines.extend(
         f"{code} — {name}"
         for code, name in COUNTRIES.items()
     )
-
     lines += [
         "",
         "Οι αγώνες εμφανίζονται εφόσον υπάρχουν στο live feed."
     ]
-
     await reply(update, "\n".join(lines))
 
 
@@ -190,7 +186,6 @@ async def leagues(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for event in supported:
             league = get_league(event)
             country = event.get("nexus_country_code", "?")
-
             if league:
                 counts[f"{country} · {league}"] += 1
 
@@ -202,7 +197,6 @@ async def leagues(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         lines = ["🏆 NEXUS LIVE LEAGUES", ""]
-
         for name, count in counts.most_common(30):
             lines.append(f"🌍 {name}\n⚽ Live matches: {count}")
 
@@ -236,7 +230,6 @@ async def suspicious(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     lines = ["🚨 NEXUS HIGH-RISK INDICATORS", ""]
-
     for row in rows:
         lines.append(
             f"🚨 {row['risk_score']}/100 · {row['risk_level']}\n"
@@ -264,13 +257,11 @@ async def asian(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply(
             update,
             "⚽ NEXUS ASIAN HANDICAP\n\n"
-            "Δεν έχουν καταγραφεί ακόμη Asian Handicap signals.\n"
-            "Αυτό δεν σημαίνει ότι δεν υπάρχουν τέτοιες αγορές στους live αγώνες."
+            "Δεν έχουν καταγραφεί ακόμη Asian Handicap signals."
         )
         return
 
     lines = ["⚽ NEXUS ASIAN HANDICAP", ""]
-
     for row in rows:
         lines.append(
             f"🌍 {row['country']}\n"
@@ -289,7 +280,7 @@ async def volume(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "SELECT COUNT(*), COALESCE(SUM(volume),0) FROM signal_history"
         ).fetchone()
 
-        countries = con.execute(
+        countries_rows = con.execute(
             """
             SELECT country, COUNT(*), COALESCE(SUM(volume),0)
             FROM signal_history
@@ -306,17 +297,14 @@ async def volume(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🌍 BY COUNTRY"
     ]
 
-    for row in countries:
-        lines.append(
-            f"{row[0]} · {row[1]} signals · {row[2]:,.2f}"
-        )
+    for row in countries_rows:
+        lines.append(f"{row[0]} · {row[1]} signals · {row[2]:,.2f}")
 
     lines += [
         "",
         "Note: αφορά τον όγκο των καταγεγραμμένων signals, "
         "όχι το συνολικό turnover όλων των αγορών."
     ]
-
     await reply(update, "\n".join(lines))
 
 
@@ -365,12 +353,11 @@ async def intel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Οι βαθμολογίες είναι ενδείξεις βάσει κανόνων, "
         "όχι απόδειξη χειραγώγησης."
     ]
-
     await reply(update, "\n".join(lines))
 
 
 async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await reply(update, "🏆 " + get_top_signals())
+    await reply(update, get_top_signals())
 
 
 async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -422,22 +409,45 @@ async def auto_scan_loop(application: Application):
         await asyncio.sleep(SCAN_INTERVAL)
 
 
+async def settlement_loop(application: Application):
+    logger.info(
+        "Automatic settlement loop started (%ss)",
+        SETTLEMENT_INTERVAL
+    )
+
+    while True:
+        try:
+            settled = await asyncio.to_thread(settle_pending_alerts)
+            if settled:
+                logger.info("Settled %s Telegram alerts", settled)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Settlement check failed")
+
+        await asyncio.sleep(SETTLEMENT_INTERVAL)
+
+
 async def post_init(application: Application):
     application.bot_data["auto_scan_task"] = application.create_task(
         auto_scan_loop(application),
         name="nexus-auto-scanner"
     )
+    application.bot_data["settlement_task"] = application.create_task(
+        settlement_loop(application),
+        name="nexus-settlement"
+    )
 
 
 async def post_shutdown(application: Application):
-    task = application.bot_data.get("auto_scan_task")
-
-    if task:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+    for name in ("auto_scan_task", "settlement_task"):
+        task = application.bot_data.get(name)
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 def main():
